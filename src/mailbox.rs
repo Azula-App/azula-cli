@@ -106,6 +106,44 @@ pub fn clear(device: &str) {
     clear_in(&mailbox_dir(), device);
 }
 
+/// Remove `delivered` — frames earlier written to the device and since known
+/// to have arrived — from the device's mailbox in `dir`, keeping anything
+/// queued after them. They are normally the head of the queue; if the cap has
+/// since trimmed it, the first place they appear in order is removed instead,
+/// and if they are no longer there at all nothing changes.
+pub fn remove_delivered_in(dir: &Path, device: &str, delivered: &[Frame]) {
+    if delivered.is_empty() {
+        return;
+    }
+    let as_json = |frames: &[Frame]| -> Vec<String> {
+        frames.iter().filter_map(|f| serde_json::to_string(f).ok()).collect()
+    };
+    let current = as_json(&load_in(dir, device));
+    let delivered = as_json(delivered);
+    let Some(at) = current.windows(delivered.len()).position(|w| w == delivered.as_slice()) else {
+        return;
+    };
+    let rest: Vec<&String> = current[..at].iter().chain(&current[at + delivered.len()..]).collect();
+    let path = device_path(dir, device);
+    if rest.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let mut content = String::new();
+    for line in rest {
+        content.push_str(line);
+        content.push('\n');
+    }
+    if let Err(e) = std::fs::write(&path, content) {
+        tracing::warn!(device=%device, error=%e, "mailbox: could not remove delivered frames");
+    }
+}
+
+/// [`remove_delivered_in`] using the default mailbox directory.
+pub fn remove_delivered(device: &str, delivered: &[Frame]) {
+    remove_delivered_in(&mailbox_dir(), device, delivered);
+}
+
 /// Returns true if the device has a non-empty mailbox file.
 pub fn has_pending(device: &str) -> bool {
     let path = device_path(&mailbox_dir(), device);
@@ -136,6 +174,29 @@ mod tests {
         assert!(matches!(&loaded[0], Frame::Token { delta, done: false } if delta == "hello"));
         assert!(matches!(&loaded[1], Frame::Token { done: true, .. }));
         assert!(matches!(&loaded[2], Frame::Thinking { on: false }));
+    }
+
+    /// Clearing what a connection delivered keeps what was queued after the
+    /// flush, and is a no-op once the frames are gone.
+    #[test]
+    fn remove_delivered_keeps_what_was_queued_since() {
+        let dir = test_dir("remove_delivered");
+        let _ = std::fs::remove_dir_all(&dir);
+        let flushed = vec![Frame::token("a"), Frame::token("b")];
+        enqueue_in(&dir, "phone", &flushed).unwrap();
+        enqueue_in(&dir, "phone", &[Frame::token("c")]).unwrap();
+
+        remove_delivered_in(&dir, "phone", &flushed);
+        let left = load_in(&dir, "phone");
+        assert_eq!(left.len(), 1);
+        assert!(matches!(&left[0], Frame::Token { delta, .. } if delta == "c"));
+
+        remove_delivered_in(&dir, "phone", &flushed);
+        assert_eq!(load_in(&dir, "phone").len(), 1, "frames no longer queued are not removed twice");
+
+        remove_delivered_in(&dir, "phone", &[Frame::token("c")]);
+        assert!(load_in(&dir, "phone").is_empty());
+        assert!(!device_path(&dir, "phone").exists(), "an emptied mailbox leaves no file");
     }
 
     #[test]

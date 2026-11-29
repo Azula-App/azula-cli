@@ -17,6 +17,7 @@
 //! lets both drop (closing the connection and, for an ephemeral session,
 //! deleting its key file).
 
+pub(crate) mod delivery;
 pub mod device;
 pub(crate) mod presence;
 pub mod relay_a2ui;
@@ -172,6 +173,12 @@ pub struct SessionCore {
     /// [`establish`] starts it. Held for its `Drop`: the loop and any dial it has
     /// in flight stop with the session, so a one-shot verb never waits on it.
     presence: Option<presence::PresenceGuard>,
+    /// A one-shot verb's session, which exits right after its one action: a
+    /// send is reported delivered only once the peer has acknowledged its bytes
+    /// (finishing the stream, see [`delivery::finish_and_confirm`]), and the
+    /// verb ends with [`Self::close`]. A long-lived session (`azula mcp`,
+    /// `watch`) never finishes a stream it means to keep.
+    one_shot: bool,
 }
 
 /// A session's retained copy of one A2UI surface — see
@@ -208,7 +215,16 @@ impl SessionCore {
             relay_conns: Arc::new(AsyncMutex::new(HashMap::new())),
             surface_state: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: None,
+            one_shot: false,
         }
+    }
+
+    /// Make this a one-shot verb's session (see [`Self::one_shot`]'s field doc).
+    /// [`establish`] takes the same choice as an argument, so its startup dials
+    /// already know it.
+    pub fn into_one_shot(mut self) -> Self {
+        self.one_shot = true;
+        self
     }
 
     /// A dialer that connects peers as this session, filling in `devices`.
@@ -220,6 +236,19 @@ impl SessionCore {
             cert: Some(self.session_cert.clone()),
             description: self.own_description.clone(),
             label: Some(self.label.clone()),
+            one_shot: self.one_shot,
+        }
+    }
+
+    /// Whether what was just written on `generation` of `name` in `map` was
+    /// delivered (see [`delivery`]): a long-lived session waits out the
+    /// connection's admission window; a one-shot one also finishes the stream
+    /// and waits for the peer's acknowledgement.
+    async fn confirm(&self, map: &DeviceMap, name: &str, generation: u64) -> delivery::Delivery {
+        if self.one_shot {
+            delivery::finish_and_confirm(map, name, generation, delivery::ACK_TIMEOUT).await
+        } else {
+            delivery::await_admission(map, name, generation).await
         }
     }
 
@@ -251,12 +280,16 @@ pub struct Established {
 /// process (design.md D2) — `azula mcp` passes the raw `--session` value
 /// (ephemeral by default); one-shot CLI verbs pass `Some("cli")` unless the
 /// user overrode it, per D2's "one-shot verbs share the `cli` conversation".
+/// `one_shot` marks a verb that does one thing and exits (see
+/// [`SessionCore::into_one_shot`]); such a caller ends with
+/// [`SessionCore::close`].
 pub async fn establish(
     label: &str,
     device_urls: Vec<String>,
     name: Option<String>,
     description: Option<String>,
     session_name: Option<String>,
+    one_shot: bool,
 ) -> Result<Established> {
     let session = SessionKey::resolve(session_name.as_deref())?;
     let (raw_endpoint, bridge_ticket) = crate::endpoint::bind_endpoint_with_secret(session.secret.clone()).await?;
@@ -331,6 +364,7 @@ pub async fn establish(
         relay_conns: Arc::new(AsyncMutex::new(HashMap::new())),
         surface_state: Arc::new(AsyncMutex::new(HashMap::new())),
         presence: None,
+        one_shot,
     };
 
     // Best-effort dial all known devices in the background.
@@ -425,9 +459,20 @@ pub struct DeviceSummary {
     pub status: DeviceLiveStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendOutcome {
+    /// Delivered: written to a connection the device kept past its admission
+    /// window (and, from a one-shot verb, acknowledged by the device).
     Sent,
+    /// The device was unreachable; the message went to its relay or the local
+    /// mailbox.
     Queued,
+    /// The device took the connection and then closed it without accepting
+    /// this session — an app that has not admitted it (its machine is not
+    /// paired, or the request is awaiting approval). Not delivered; the
+    /// message went to the relay or the local mailbox like an offline send,
+    /// and arrives once the device accepts the session.
+    Refused,
 }
 
 pub struct FileSent {
@@ -477,6 +522,14 @@ pub struct SetNameOutcome {
 pub enum SayOutcome {
     Delivered { turn: u64, max: u64 },
     Queued,
+    /// As [`SendOutcome::Refused`]: the peer took the connection and closed it
+    /// without accepting this session; queued like an offline send.
+    Refused,
+}
+
+/// The frames that carry one `send_message` text: a streamed assistant reply.
+fn message_frames(text: &str) -> [Frame; 4] {
+    [Frame::thinking(true), Frame::token(text), Frame::token_done(), Frame::thinking(false)]
 }
 
 // ---------------------------------------------------------------------------
@@ -647,39 +700,70 @@ impl SessionCore {
     /// second, when a relay hint is known (delivered there as a `Chat`
     /// frame, appended by the relay as an `agent_in` log entry); the local
     /// per-device JSONL mailbox last, only when no relay hint is known.
+    ///
+    /// Direct delivery counts as [`SendOutcome::Sent`] only once it is
+    /// established (see [`delivery`]): the connection outlived its admission
+    /// window without the device ending it, and — from a one-shot verb — the
+    /// device acknowledged the bytes. A device that took the connection and
+    /// then closed it is [`SendOutcome::Refused`], and the message goes down
+    /// the rest of the chain exactly as an unreachable device's does.
     pub async fn send_message(&self, device_name: &str, text: String) -> Result<SendOutcome, CoreError> {
-        let queue_local = |text: String| mailbox::enqueue(device_name, &[
-            Frame::thinking(true),
-            Frame::token(text),
-            Frame::token_done(),
-            Frame::thinking(false),
-        ]);
-
         let conn = match self.ensure_device(device_name).await {
             Ok(c) => c,
-            Err(_) => {
-                if let Some(outcome) = self.try_deliver_via_relay(device_name, &text).await {
-                    return outcome;
+            Err(_) => return Ok(self.deliver_later(device_name, &text, SendOutcome::Queued).await),
+        };
+
+        let written = {
+            let mut send_guard = conn.send.lock().await;
+            match send_guard.as_mut() {
+                None => None,
+                Some(send) => {
+                    let mut written = Ok(());
+                    for frame in message_frames(&text) {
+                        if let Err(e) = write_frame(send, &frame).await {
+                            written = Err(e);
+                            break;
+                        }
+                    }
+                    Some(written)
                 }
-                queue_local(text);
-                return Ok(SendOutcome::Queued);
             }
         };
-
-        let mut send_guard = conn.send.lock().await;
-        let Some(send) = send_guard.as_mut() else {
-            drop(send_guard);
-            if let Some(outcome) = self.try_deliver_via_relay(device_name, &text).await {
-                return outcome;
+        let delivery = match written {
+            None => return Ok(self.deliver_later(device_name, &text, SendOutcome::Queued).await),
+            Some(Err(e)) => {
+                tracing::warn!(device = %device_name, error = %e, "core: send failed; queueing the message");
+                // The connection is gone; its reader says whether the device
+                // ended it.
+                match delivery::admission(&self.devices, device_name, conn.generation).await {
+                    delivery::Delivery::Refused => delivery::Delivery::Refused,
+                    _ => delivery::Delivery::Lost,
+                }
             }
-            queue_local(text);
-            return Ok(SendOutcome::Queued);
+            Some(Ok(())) => self.confirm(&self.devices, device_name, conn.generation).await,
         };
+        Ok(match delivery {
+            delivery::Delivery::Admitted => SendOutcome::Sent,
+            delivery::Delivery::Refused => self.deliver_later(device_name, &text, SendOutcome::Refused).await,
+            delivery::Delivery::Lost => self.deliver_later(device_name, &text, SendOutcome::Queued).await,
+        })
+    }
 
-        for frame in [Frame::thinking(true), Frame::token(text), Frame::token_done(), Frame::thinking(false)] {
-            write_frame(send, &frame).await.map_err(|e| CoreError::Transport(e.to_string()))?;
+    /// The rest of the delivery chain for a message that did not go out
+    /// directly — the relay, else the local mailbox — reporting `outcome`.
+    async fn deliver_later(&self, device_name: &str, text: &str, outcome: SendOutcome) -> SendOutcome {
+        if !self.try_deliver_via_relay(device_name, text).await {
+            mailbox::enqueue(device_name, &message_frames(text));
         }
-        Ok(SendOutcome::Sent)
+        outcome
+    }
+
+    /// As [`Self::deliver_later`], for a peer-bridge `say`.
+    async fn say_later(&self, device_name: &str, text: &str, outcome: SayOutcome) -> SayOutcome {
+        if !self.try_deliver_via_relay(device_name, text).await {
+            mailbox::enqueue(device_name, &[Frame::Chat { text: text.to_string(), id: None }]);
+        }
+        outcome
     }
 
 
@@ -713,19 +797,33 @@ impl SessionCore {
     /// `Hello{cert}`) and deliver `text` as a `Chat` frame — the relay
     /// appends it as an `agent_in` entry keyed by this session's public key,
     /// so the phone picks it up on its next sync (live-pushed if a sync
-    /// connection is already open). Returns `None` when no relay is known,
-    /// or the relay itself couldn't be reached/written to either — either
-    /// way the caller falls through to the local JSONL mailbox (step 3);
-    /// `Some(Ok(SendOutcome::Queued))` on a successful relay hand-off.
-    async fn try_deliver_via_relay(&self, device_name: &str, text: &str) -> Option<Result<SendOutcome, CoreError>> {
-        let ticket = registry::relay_for(device_name)?;
-        let conn = self.ensure_relay(&ticket).await.ok()?;
-        let mut send_guard = conn.send.lock().await;
-        let send = send_guard.as_mut()?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        match write_frame(send, &Frame::Chat { text: text.to_string(), id: Some(id) }).await {
-            Ok(()) => Some(Ok(SendOutcome::Queued)),
-            Err(_) => None,
+    /// connection is already open). Returns `false` when no relay is known,
+    /// or the relay itself couldn't be reached, written to, or did not keep
+    /// the message — either way the caller falls through to the local JSONL
+    /// mailbox (step 3); `true` on an established relay hand-off.
+    ///
+    /// "Established" is the same check a direct send gets (see [`delivery`]):
+    /// a relay that does not know this session's machine root reads `Hello`
+    /// and closes the connection, and the write before that close succeeds
+    /// locally all the same. Counting the write as the hand-off lost the
+    /// message (cli-send-delivery-truthfulness, task 3.6).
+    async fn try_deliver_via_relay(&self, device_name: &str, text: &str) -> bool {
+        let Some(ticket) = registry::relay_for(device_name) else { return false };
+        let Ok(conn) = self.ensure_relay(&ticket).await else { return false };
+        {
+            let mut send_guard = conn.send.lock().await;
+            let Some(send) = send_guard.as_mut() else { return false };
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            if write_frame(send, &Frame::Chat { text: text.to_string(), id: Some(id) }).await.is_err() {
+                return false;
+            }
+        }
+        match self.confirm(&self.relay_conns, &ticket, conn.generation).await {
+            delivery::Delivery::Admitted => true,
+            other => {
+                tracing::warn!(device = %device_name, outcome = ?other, "core: the relay did not take the message; queueing it locally");
+                false
+            }
         }
     }
 
@@ -774,15 +872,29 @@ impl SessionCore {
         let frames = filexfer::build_file_frames(id, name.clone(), mime.clone(), caption, &bytes)
             .map_err(|e| CoreError::Usage(e.to_string()))?;
 
-        let mut send_guard = conn.send.lock().await;
-        let Some(send) = send_guard.as_mut() else {
-            return Err(CoreError::Transport(format!("device '{device_name}' send stream closed")));
-        };
-        for frame in &frames {
-            write_frame(send, frame).await.map_err(|e| CoreError::Transport(e.to_string()))?;
+        {
+            let mut send_guard = conn.send.lock().await;
+            let Some(send) = send_guard.as_mut() else {
+                return Err(CoreError::Transport(format!("device '{device_name}' send stream closed")));
+            };
+            for frame in &frames {
+                write_frame(send, frame).await.map_err(|e| CoreError::Transport(e.to_string()))?;
+            }
         }
 
-        Ok(FileSent { name, mime, size })
+        // Not delivered until established (see `delivery`). There is no
+        // fallback to fall into — a file is never queued — so a send that did
+        // not land is an error, not a success.
+        match self.confirm(&self.devices, device_name, conn.generation).await {
+            delivery::Delivery::Admitted => Ok(FileSent { name, mime, size }),
+            delivery::Delivery::Refused => Err(CoreError::Operational(format!(
+                "'{name}' was not delivered: '{device_name}' closed the connection without accepting this session \
+                 (pair or approve it on the device, then send again)"
+            ))),
+            delivery::Delivery::Lost => Err(CoreError::Operational(format!(
+                "'{name}' was not delivered: the connection to '{device_name}' was lost before the device acknowledged it"
+            ))),
+        }
     }
 
     /// Drain new messages from one device, or from every device if `device`
@@ -933,13 +1045,7 @@ impl SessionCore {
     pub async fn say(&self, device_name: &str, text: String, done: Option<bool>, max_turns: u64) -> Result<SayOutcome, CoreError> {
         let conn = match self.ensure_device(device_name).await {
             Ok(c) => c,
-            Err(_) => {
-                if let Some(outcome) = self.try_deliver_via_relay(device_name, &text).await {
-                    return outcome.map(|_| SayOutcome::Queued);
-                }
-                mailbox::enqueue(device_name, &[Frame::Chat { text: text.clone(), id: None }]);
-                return Ok(SayOutcome::Queued);
-            }
+            Err(_) => return Ok(self.say_later(device_name, &text, SayOutcome::Queued).await),
         };
 
         if conn.closed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -961,11 +1067,8 @@ impl SessionCore {
         {
             let mut send_guard = conn.send.lock().await;
             let Some(send) = send_guard.as_mut() else {
-                if let Some(outcome) = self.try_deliver_via_relay(device_name, &text).await {
-                    return outcome.map(|_| SayOutcome::Queued);
-                }
-                mailbox::enqueue(device_name, &[Frame::Chat { text: text.clone(), id: None }]);
-                return Ok(SayOutcome::Queued);
+                drop(send_guard);
+                return Ok(self.say_later(device_name, &text, SayOutcome::Queued).await);
             };
             if let Err(e) = write_frame(send, &Frame::Chat { text: text.clone(), id: None }).await {
                 return Err(CoreError::Transport(format!("failed to send to '{device_name}': {e}")));
@@ -974,6 +1077,13 @@ impl SessionCore {
                 let closing = Frame::Chat { text: format!("[conversation ended by {}]", self.own_name), id: None };
                 let _ = write_frame(send, &closing).await;
             }
+        }
+
+        // Delivered only once established, as for `send_message`.
+        match self.confirm(&self.devices, device_name, conn.generation).await {
+            delivery::Delivery::Admitted => {}
+            delivery::Delivery::Refused => return Ok(self.say_later(device_name, &text, SayOutcome::Refused).await),
+            delivery::Delivery::Lost => return Ok(self.say_later(device_name, &text, SayOutcome::Queued).await),
         }
 
         if done == Some(true) {
@@ -1264,6 +1374,35 @@ impl SessionCore {
             let _ = registry::remove(device_name);
         }
         write_state(&self.label, &self.devices).await;
+    }
+
+    /// End this session gracefully: for every live connection (devices and
+    /// relays), wait out its admission window, finish its stream and wait —
+    /// bounded by [`delivery::CLOSE_ACK_TIMEOUT`], all at once — for the peer
+    /// to acknowledge what was written, clearing queued mail a dial flushed
+    /// once it has; then close the endpoint, which tells each peer the
+    /// connection is over instead of leaving it to time out.
+    ///
+    /// Every one-shot verb ends with this. Dropping the endpoint instead (iroh:
+    /// "Endpoint dropped without calling Endpoint::close") abandoned whatever
+    /// was still in the send buffers, which for a verb that had just written
+    /// was everything it wrote.
+    pub async fn close(mut self) {
+        // No more redials while closing.
+        drop(self.presence.take());
+        let mut settling = tokio::task::JoinSet::new();
+        for map in [self.devices.clone(), self.relay_conns.clone()] {
+            let live: Vec<(String, u64)> =
+                map.lock().await.iter().filter(|(_, c)| c.connected).map(|(n, c)| (n.clone(), c.generation)).collect();
+            for (name, generation) in live {
+                let map = map.clone();
+                settling.spawn(async move {
+                    delivery::finish_and_confirm(&map, &name, generation, delivery::CLOSE_ACK_TIMEOUT).await
+                });
+            }
+        }
+        while settling.join_next().await.is_some() {}
+        self.endpoint.close().await;
     }
 
     /// This session's pairing URL: a freshly minted 24h invite (against the
@@ -1567,6 +1706,87 @@ mod relay_tests {
             mailbox::load("phone").is_empty(),
             "must NOT have fallen back to the local mailbox once the relay took it"
         );
+
+        unisolate();
+    }
+
+    /// From a one-shot verb the relay hand-off finishes the stream, and the
+    /// relay closes the connection once it has read to the end. That close is
+    /// the relay being done, not refusing: the message is on the relay and
+    /// nowhere else.
+    #[tokio::test]
+    async fn a_one_shot_relay_hand_off_is_not_mistaken_for_a_refusal() {
+        let _guard = registry::ENV_TEST_LOCK.lock().await;
+        isolate("one_shot_relay");
+
+        let machine = SecretKey::from_bytes(&seed(0x90));
+        let (relay_ticket, relay_store, _a2ui, relay_device_pk) =
+            spawn_fake_relay("one_shot_relay", machine.public()).await;
+        let session_ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let session_cert =
+            certs::mint_session_cert(&machine, session_ep.id(), certs::DEFAULT_SESSION_EXPIRY).encode();
+        let core = SessionCore::from_parts(
+            Arc::new(session_ep),
+            Arc::new(AsyncMutex::new(HashMap::new())),
+            "test".to_string(),
+            "session-ticket".to_string(),
+            "session".to_string(),
+            session_cert,
+            Some(machine),
+        )
+        .into_one_shot();
+        registry::set_relay("phone", &relay_ticket).unwrap();
+
+        let outcome = core.send_message("phone", "via the relay".to_string()).await.unwrap();
+        core.close().await;
+        assert!(matches!(outcome, SendOutcome::Queued));
+        assert!(mailbox::load("phone").is_empty(), "the relay has it; nothing queued locally");
+        let entries = relay_store.read_from(&relay_device_pk, 0).await.unwrap();
+        assert_eq!(entries.len(), 1, "the relay holds exactly the one message");
+
+        unisolate();
+    }
+
+    /// Design open question / task 3.6: the relay path had the same optimistic
+    /// report. A relay that refuses the session (its root is not one the relay
+    /// knows) closes the connection right after reading `Hello`; the message
+    /// must not be reported as handed to it — it falls through to the local
+    /// mailbox instead of being lost.
+    #[tokio::test]
+    async fn a_relay_that_refuses_the_session_does_not_take_the_message() {
+        let _guard = registry::ENV_TEST_LOCK.lock().await;
+        isolate("relay_refuses");
+
+        // The relay knows one machine root; the session chains to another.
+        let relay_root = SecretKey::from_bytes(&seed(0x30));
+        let (relay_ticket, relay_store, _a2ui, relay_device_pk) =
+            spawn_fake_relay("relay_refuses", relay_root.public()).await;
+        let stranger_machine = SecretKey::from_bytes(&seed(0x50));
+        let session_ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let session_cert =
+            certs::mint_session_cert(&stranger_machine, session_ep.id(), certs::DEFAULT_SESSION_EXPIRY).encode();
+        let core = SessionCore::from_parts(
+            Arc::new(session_ep),
+            Arc::new(AsyncMutex::new(HashMap::new())),
+            "test".to_string(),
+            "session-ticket".to_string(),
+            "session".to_string(),
+            session_cert,
+            Some(stranger_machine),
+        );
+        registry::set_relay("phone", &relay_ticket).unwrap();
+
+        let outcome = core.send_message("phone", "for the relay".to_string()).await.unwrap();
+        assert!(matches!(outcome, SendOutcome::Queued), "still queued — but somewhere it will be delivered from");
+        let queued: Vec<String> = mailbox::load("phone")
+            .into_iter()
+            .filter_map(|f| match f {
+                Frame::Token { delta, .. } if !delta.is_empty() => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued, vec!["for the relay".to_string()], "a refused relay hand-off falls through to the local mailbox");
+        assert!(relay_store.read_from(&relay_device_pk, 0).await.unwrap().is_empty(), "the relay took nothing");
 
         unisolate();
     }

@@ -36,11 +36,14 @@ pub(super) struct FileSendArgs {
 pub(super) async fn send(args: FileSendArgs, label: &super::SessionLabel) -> Result<()> {
     let session_name = super::resolve_cli_session_name(args.session.session.clone());
     let est =
-        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name)).await?;
+        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name), true)
+            .await?;
     let core = est.core;
     let device = super::resolve_or_exit(&core, args.device.device.as_deref()).await;
 
-    match core.send_file(&device, &args.path, args.caption).await {
+    let result = core.send_file(&device, &args.path, args.caption).await;
+    core.close().await;
+    match result {
         Ok(sent) => {
             if args.json {
                 super::print_json(&serde_json::json!({

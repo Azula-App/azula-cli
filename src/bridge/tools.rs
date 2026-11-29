@@ -200,6 +200,20 @@ fn core_err_to_tool_result(e: CoreError) -> Result<CallToolResult, ErrorData> {
     }
 }
 
+/// The `send_message` tool's result text for one outcome. A refused message is
+/// a successful call (it is queued, like an offline one) whose text says it
+/// was not delivered and why — never the delivered `ok`.
+pub(super) fn send_message_text(device: &str, outcome: core::SendOutcome) -> String {
+    match outcome {
+        core::SendOutcome::Sent => "ok".to_string(),
+        core::SendOutcome::Queued => format!("queued for delivery to '{device}' (offline)"),
+        core::SendOutcome::Refused => format!(
+            "not delivered: '{device}' closed the connection without accepting this session; queued for delivery \
+             once it does (the user needs to pair or approve this session on the device)"
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MCP server handler
 // ---------------------------------------------------------------------------
@@ -290,13 +304,10 @@ impl AzulaBridge {
     }
 
     /// Send a text message to a device.
-    #[tool(description = "Send a text message to a named azula device. The text appears as a streamed azula-assistant reply in the app.")]
+    #[tool(description = "Send a text message to a named azula device. The text appears as a streamed azula-assistant reply in the app. Returns \"ok\" once the device has the message. If the device is unreachable the message is queued (relay or local mailbox) and delivered later; if the device took the connection but closed it without accepting this session (not yet paired or approved on the phone), the result says so — the message is not delivered and is queued the same way until it accepts.")]
     pub(super) async fn send_message(&self, Parameters(args): Parameters<SendMessageArgs>) -> Result<CallToolResult, ErrorData> {
         match self.core.send_message(&args.device, args.text).await {
-            Ok(core::SendOutcome::Sent) => Ok(CallToolResult::success(vec![Content::text("ok")])),
-            Ok(core::SendOutcome::Queued) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "queued for delivery to '{}' (offline)", args.device
-            ))])),
+            Ok(outcome) => Ok(CallToolResult::success(vec![Content::text(send_message_text(&args.device, outcome))])),
             Err(e) => core_err_to_tool_result(e),
         }
     }
@@ -399,6 +410,10 @@ impl AzulaBridge {
             Ok(core::SayOutcome::Queued) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "queued for delivery to '{}' (offline)", args.device
             ))])),
+            Ok(core::SayOutcome::Refused) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "not delivered: '{}' closed the connection without accepting this session; queued for delivery once it does",
+                args.device
+            ))])),
             Err(e) => core_err_to_tool_result(e),
         }
     }
@@ -413,7 +428,8 @@ impl AzulaBridge {
             Ok((surface_id, core::SendOutcome::Sent)) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "rendered surface '{surface_id}' on '{}'", args.device
             ))])),
-            Ok((surface_id, core::SendOutcome::Queued)) => Ok(CallToolResult::success(vec![Content::text(format!(
+            // (The A2UI paths only ever report Sent or Queued.)
+            Ok((surface_id, core::SendOutcome::Queued | core::SendOutcome::Refused)) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "surface '{surface_id}' queued for replay via relay to '{}' (offline)", args.device
             ))])),
             Err(e) => core_err_to_tool_result(e),
@@ -427,7 +443,7 @@ impl AzulaBridge {
             Ok(core::SendOutcome::Sent) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "updated surface '{}' at '{}'", args.surface_id, args.path
             ))])),
-            Ok(core::SendOutcome::Queued) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(core::SendOutcome::Queued | core::SendOutcome::Refused) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "surface '{}' update queued for replay via relay (offline)", args.surface_id
             ))])),
             Err(e) => core_err_to_tool_result(e),
@@ -441,7 +457,7 @@ impl AzulaBridge {
             Ok(core::SendOutcome::Sent) => {
                 Ok(CallToolResult::success(vec![Content::text(format!("deleted surface '{}'", args.surface_id))]))
             }
-            Ok(core::SendOutcome::Queued) => Ok(CallToolResult::success(vec![Content::text(format!(
+            Ok(core::SendOutcome::Queued | core::SendOutcome::Refused) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "surface '{}' deletion queued for replay via relay (offline)", args.surface_id
             ))])),
             Err(e) => core_err_to_tool_result(e),

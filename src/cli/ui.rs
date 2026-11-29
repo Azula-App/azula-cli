@@ -129,11 +129,14 @@ pub(super) async fn render(args: UiRenderArgs, label: &super::SessionLabel) -> R
 
     let session_name = super::resolve_cli_session_name(args.session.session.clone());
     let est =
-        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name)).await?;
+        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name), true)
+            .await?;
     let core = est.core;
     let device = super::resolve_or_exit(&core, args.device.device.as_deref()).await;
 
-    match core.render_ui(&device, components, data_model, args.surface).await {
+    let result = core.render_ui(&device, components, data_model, args.surface).await;
+    core.close().await;
+    match result {
         Ok(surface_id) => {
             if args.json {
                 super::print_json(&serde_json::json!({"status": "rendered", "device": device, "surface": surface_id}));
@@ -157,11 +160,14 @@ pub(super) async fn update(args: UiUpdateArgs, label: &super::SessionLabel) -> R
 
     let session_name = super::resolve_cli_session_name(args.session.session.clone());
     let est =
-        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name)).await?;
+        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name), true)
+            .await?;
     let core = est.core;
     let device = super::resolve_or_exit(&core, args.device.device.as_deref()).await;
 
-    match core.update_ui(&device, &args.surface, &args.pointer, value).await {
+    let result = core.update_ui(&device, &args.surface, &args.pointer, value).await;
+    core.close().await;
+    match result {
         Ok(()) => {
             if args.json {
                 super::print_json(&serde_json::json!({
@@ -179,11 +185,14 @@ pub(super) async fn update(args: UiUpdateArgs, label: &super::SessionLabel) -> R
 pub(super) async fn delete(args: UiDeleteArgs, label: &super::SessionLabel) -> Result<()> {
     let session_name = super::resolve_cli_session_name(args.session.session.clone());
     let est =
-        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name)).await?;
+        crate::core::establish("cli", vec![], label.name.clone(), label.description.clone(), Some(session_name), true)
+            .await?;
     let core = est.core;
     let device = super::resolve_or_exit(&core, args.device.device.as_deref()).await;
 
-    match core.delete_ui(&device, &args.surface).await {
+    let result = core.delete_ui(&device, &args.surface).await;
+    core.close().await;
+    match result {
         Ok(()) => {
             if args.json {
                 super::print_json(&serde_json::json!({"status": "deleted", "device": device, "surface": args.surface}));

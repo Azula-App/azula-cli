@@ -96,6 +96,19 @@ pub struct DeviceConn {
     /// alone (the operator asked for it to be down) until something connects it
     /// again — a send's lazy redial, or the device dialing in.
     pub(crate) held: bool,
+    /// When what is written on the current connection counts as admitted by
+    /// the peer (see [`super::delivery`]): the end of the admission window for
+    /// a connection this session dialed, the moment of attaching for one the
+    /// peer dialed in (dialing us is admitting us). `None` before any connection.
+    pub(crate) admitted_at: Option<tokio::time::Instant>,
+    /// How the most recent connection to end ended, and its generation — so a
+    /// send can tell "the peer turned us away" from "the link was lost".
+    pub(crate) ended: Option<(u64, super::delivery::StreamEnd)>,
+    /// Queued mail a dial wrote into the current connection, with that
+    /// connection's generation. It stays in the mailbox until the connection
+    /// is admitted (see [`super::delivery::await_admission`]): an app that turns
+    /// the session away would otherwise take it with it.
+    pub(crate) flushed: Option<(u64, Vec<Frame>)>,
 }
 
 /// Source of connection generations. `0` is reserved for "never connected".
@@ -119,6 +132,9 @@ impl DeviceConn {
             dial_lock: Arc::new(AsyncMutex::new(())),
             dial_seq: 0,
             held: false,
+            admitted_at: None,
+            ended: None,
+            flushed: None,
         }
     }
 
@@ -127,11 +143,17 @@ impl DeviceConn {
     /// the device was down — put a `connected` event in the inbox. The inbox
     /// itself is *kept* across reconnects: a consumer long-polling it must see
     /// the reconnect and what follows, and whatever the peer sent just before a
-    /// drop must not vanish with a swapped-out queue.
-    async fn attach(&mut self, send: SendStream) -> u64 {
+    /// drop must not vanish with a swapped-out queue. `admitted_at` is when
+    /// what is written on it counts as admitted (see [`Self::admitted_at`]).
+    async fn attach(&mut self, send: SendStream, admitted_at: tokio::time::Instant) -> u64 {
         *self.send.lock().await = Some(send);
         let was_connected = std::mem::replace(&mut self.connected, true);
         self.held = false;
+        self.admitted_at = Some(admitted_at);
+        // Mail flushed into a superseded connection is settled by whichever
+        // flush happens on this one (a dial writes the whole mailbox again; an
+        // accept writes and clears it).
+        self.flushed = None;
         self.generation = next_generation();
         if !was_connected {
             push_entry(&self.inbox, InboxEntry::Connected);
@@ -177,13 +199,23 @@ pub(crate) fn dial_target(ticket_str: &str) -> Result<EndpointAddr> {
     }
 }
 
+/// Dial a device and open the stream pair, as tests stand in for a peer.
+#[cfg(test)]
 pub(crate) async fn dial_device(
     endpoint: &Endpoint,
     ticket_str: &str,
 ) -> Result<(SendStream, RecvStream)> {
+    let (_conn, send, recv) = dial_connection(endpoint, ticket_str).await?;
+    Ok((send, recv))
+}
+
+/// Dial a device and open the stream pair, returning the connection too (for
+/// its round-trip time).
+async fn dial_connection(endpoint: &Endpoint, ticket_str: &str) -> Result<(Connection, SendStream, RecvStream)> {
     let addr = dial_target(ticket_str)?;
     let conn = endpoint.connect(addr, LLM_ALPN).await?;
-    Ok(conn.open_bi().await?)
+    let (send, recv) = conn.open_bi().await?;
+    Ok((conn, send, recv))
 }
 
 /// How a dial request relates to a connection that may already exist or be in
@@ -243,6 +275,11 @@ pub(crate) struct Dialer {
     /// The runtime-state label (`bridge.json`'s `bind`); `None` skips the
     /// state-file refresh (the relay's connection cache has no state file).
     pub(crate) label: Option<String>,
+    /// A one-shot verb's session: queued mail a dial flushes is cleared by the
+    /// verb's own [`super::SessionCore::close`], once the peer has acknowledged
+    /// it, rather than by a background task that a process exit could beat to
+    /// the acknowledgement.
+    pub(crate) one_shot: bool,
 }
 
 impl Dialer {
@@ -343,15 +380,21 @@ impl Dialer {
     /// pass its accept gate — and `cert` — this session's own `azd…`
     /// certificate, so a peer that already trusts our machine root can
     /// auto-admit us without an invite at all, see `certs.rs`/design.md D1),
-    /// then the `thinking(false)` handshake, then flushes the mailbox. On
+    /// then the `thinking(false)` handshake, then writes the queued mailbox. On
     /// success it registers the connection (resetting the conversation) and
     /// starts its reader. Every dial path goes through here, so a presence
     /// redial does exactly what the startup dial does.
     ///
+    /// The mailbox is *written* here, ahead of anything the caller sends, so
+    /// queued mail keeps its order; it is *cleared* only once the peer has kept
+    /// the connection past its admission window (see [`super::delivery`]). An
+    /// app turns a session it will not admit away right after reading `Hello`,
+    /// and clearing on the write took the queued mail with it.
+    ///
     /// `quiet` demotes the failure log from warn to debug: a background retry
     /// of a phone that is asleep fails every minute, and that is not news.
     async fn dial_registered(&self, name: &str, ticket: &str, invite: Option<&str>, quiet: bool) -> bool {
-        let (mut send, recv) = match dial_device(&self.endpoint, ticket).await {
+        let (connection, mut send, recv) = match dial_connection(&self.endpoint, ticket).await {
             Ok(streams) => streams,
             Err(e) => {
                 if quiet {
@@ -373,10 +416,15 @@ impl Dialer {
             warn!(device=%name, error=%e, "bridge: handshake write failed");
             return false;
         }
-        // Flush any queued mailbox frames before handing off the stream.
-        if let Err(e) = flush_mailbox(name, &mut send).await {
-            warn!(device=%name, error=%e, "bridge: mailbox flush failed (continuing)");
-        }
+        // Write any queued mailbox frames before handing off the stream; they
+        // are cleared once the connection is admitted.
+        let flushed = match write_mailbox(name, &mut send).await {
+            Ok(frames) => frames,
+            Err(e) => {
+                warn!(device=%name, error=%e, "bridge: mailbox flush failed (continuing)");
+                Vec::new()
+            }
+        };
         if let Some(description) = &self.description {
             let profile = Frame::Profile {
                 name: self.own_name.clone(),
@@ -389,18 +437,33 @@ impl Dialer {
             }
         }
 
+        let admitted_at = tokio::time::Instant::now() + super::delivery::admission_window(&connection);
+        let has_flushed = !flushed.is_empty();
         let (generation, inbox) = {
             let mut guard = self.devices.lock().await;
             let conn = guard
                 .entry(name.to_string())
                 .or_insert_with(|| DeviceConn::new(ticket.to_string()).with_invite(invite.map(String::from)));
-            let generation = conn.attach(send).await;
+            let generation = conn.attach(send, admitted_at).await;
+            if has_flushed {
+                conn.flushed = Some((generation, flushed));
+            }
             conn.ticket = ticket.to_string();
             conn.invite = invite.map(String::from);
             conn.reset_conversation();
             (generation, conn.inbox.clone())
         };
         tokio::spawn(reader_task(recv, inbox, self.devices.clone(), name.to_string(), generation, self.label.clone()));
+        if has_flushed && !self.one_shot {
+            // Nothing else may look at this connection again (a presence redial
+            // with mail queued and no send behind it), so settle the flushed
+            // mail in the background.
+            let devices = self.devices.clone();
+            let name = name.to_string();
+            tokio::spawn(async move {
+                super::delivery::await_admission(&devices, &name, generation).await;
+            });
+        }
         info!(device=%name, "bridge: connected");
         if let Some(label) = &self.label {
             write_state(label, &self.devices).await;
@@ -418,11 +481,12 @@ async fn reader_task(
     generation: u64,
     state_label: Option<String>,
 ) {
-    read_frames_into(BufReader::new(recv), inbox, &device_name).await;
-    connection_ended(&devices, &device_name, generation, state_label.as_deref()).await;
+    let end = read_frames_into(BufReader::new(recv), inbox, &device_name).await;
+    connection_ended(&devices, &device_name, generation, state_label.as_deref(), end).await;
 }
 
-/// A connection's stream has ended (EOF, error, or the connection closing).
+/// A connection's stream has ended (EOF, error, or the connection closing),
+/// `end` saying which side ended it.
 ///
 /// If it is still the device's *current* connection, mark the device
 /// disconnected, drop the dead send handle (best effort — a writer mid-flight
@@ -430,12 +494,19 @@ async fn reader_task(
 /// event; the next send then redials via `ensure_device`, and the presence loop
 /// picks the device up. A connection that was already superseded or explicitly
 /// disconnected changes nothing, so it can't take a live replacement down.
-pub(crate) async fn connection_ended(devices: &DeviceMap, name: &str, generation: u64, state_label: Option<&str>) {
+pub(crate) async fn connection_ended(
+    devices: &DeviceMap,
+    name: &str,
+    generation: u64,
+    state_label: Option<&str>,
+    end: super::delivery::StreamEnd,
+) {
     let went_down = {
         let mut guard = devices.lock().await;
         match guard.get_mut(name) {
             Some(conn) if conn.connected && conn.generation == generation => {
                 conn.connected = false;
+                conn.ended = Some((generation, end));
                 if let Ok(mut send) = conn.send.try_lock() {
                     *send = None;
                 }
@@ -554,8 +625,13 @@ fn push_frame(inbox: &Inbox, transfers: &mut Transfers, frame: Frame) {
 /// ticket "at machine pairing time") is parsed and persisted
 /// (`registry::set_relay`) rather than surfaced as an inbox line — `device_name`
 /// is the registry name this connection is filed under. Generic over the
-/// reader so the behavior is unit-testable over an in-memory pipe.
-pub(crate) async fn read_frames_into<R: tokio::io::AsyncRead + Unpin>(reader: BufReader<R>, inbox: Inbox, device_name: &str) {
+/// reader so the behavior is unit-testable over an in-memory pipe. Returns how
+/// the stream ended.
+pub(crate) async fn read_frames_into<R: tokio::io::AsyncRead + Unpin>(
+    reader: BufReader<R>,
+    inbox: Inbox,
+    device_name: &str,
+) -> super::delivery::StreamEnd {
     read_frames_into_with(reader, inbox, Transfers::new(), device_name).await
 }
 
@@ -567,7 +643,7 @@ async fn read_frames_into_with<R: tokio::io::AsyncRead + Unpin>(
     inbox: Inbox,
     mut transfers: Transfers,
     device_name: &str,
-) {
+) -> super::delivery::StreamEnd {
     loop {
         match read_frame(&mut reader).await {
             Ok(Some(Frame::RelayHint { ticket })) => match registry::set_relay(device_name, &ticket) {
@@ -575,26 +651,37 @@ async fn read_frames_into_with<R: tokio::io::AsyncRead + Unpin>(
                 Err(e) => warn!(device = %device_name, error = %e, "core: failed to persist relay hint"),
             },
             Ok(Some(frame)) => push_frame(&inbox, &mut transfers, frame),
-            Ok(None) => break,
+            Ok(None) => return super::delivery::StreamEnd::ByPeer,
             Err(e) => {
-                warn!(error = %e, "bridge: app stream read error");
-                break;
+                if super::delivery::is_orderly_close(&e) {
+                    debug!(device = %device_name, error = %e, "bridge: connection closed");
+                } else {
+                    warn!(error = %e, "bridge: app stream read error");
+                }
+                return super::delivery::StreamEnd::of_read_error(&e);
             }
         }
     }
 }
 
-/// Flush any queued mailbox frames to a device over its send stream.
-/// Clears the mailbox only if all writes succeed; leaves it intact on error.
-async fn flush_mailbox(device: &str, send: &mut SendStream) -> Result<()> {
+/// Write any queued mailbox frames to a device over its send stream, leaving
+/// the mailbox as it is, and return what was written. The caller clears them
+/// once they are known to be delivered.
+async fn write_mailbox(device: &str, send: &mut SendStream) -> Result<Vec<Frame>> {
     let frames = mailbox::load(device);
-    if frames.is_empty() {
-        return Ok(());
-    }
     for f in &frames {
         write_frame(send, f).await?;
     }
-    mailbox::clear(device);
+    Ok(frames)
+}
+
+/// Flush any queued mailbox frames to a device over its send stream.
+/// Clears the mailbox only if all writes succeed; leaves it intact on error.
+/// Only for a connection the peer dialed in — one it has admitted by dialing.
+async fn flush_mailbox(device: &str, send: &mut SendStream) -> Result<()> {
+    if !write_mailbox(device, send).await?.is_empty() {
+        mailbox::clear(device);
+    }
     Ok(())
 }
 
@@ -853,8 +940,9 @@ async fn accept_incoming(
         // Install the stream and mark the device live; preserve turns/closed so
         // an ongoing conversation is not interrupted by a re-dial from the peer.
         // The entry's inbox is kept (not swapped for a fresh one) so a consumer
-        // already waiting on it sees this reconnect and what follows.
-        let generation = entry.attach(send).await;
+        // already waiting on it sees this reconnect and what follows. A peer
+        // that dialed us has admitted us: no admission window.
+        let generation = entry.attach(send, tokio::time::Instant::now()).await;
         // Don't downgrade a dialable ticket we already hold for this very
         // endpoint to the bare id — it carries addresses the bare id lacks.
         if registry::endpoint_id_of(&entry.ticket) != Some(remote_id) {
@@ -874,14 +962,15 @@ async fn accept_incoming(
 
     // Continue draining frames; reader already consumed the hello. When the
     // peer goes away, record it so the device stops reading as connected.
-    read_frames_into_with(reader, inbox, transfers, &peer_name).await;
-    connection_ended(&devices, &peer_name, generation, Some(&bind)).await;
+    let end = read_frames_into_with(reader, inbox, transfers, &peer_name).await;
+    connection_ended(&devices, &peer_name, generation, Some(&bind), end).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::delivery::StreamEnd;
     use crate::core::test_support::{core_knowing, eventually, isolate, unisolate, PhoneStub};
     use crate::proto::write_frame;
     use iroh::address_lookup::memory::MemoryLookup;
@@ -937,6 +1026,7 @@ mod tests {
             cert: Some("azd-test-cert".into()),
             description: None,
             label: None,
+            one_shot: false,
         };
 
         assert!(dialer.ensure("phone", "ignored: the entry's own ticket wins", None).await);
@@ -988,10 +1078,10 @@ mod tests {
         let _second = stub.next_link(WITHIN).await.expect("second link");
         assert_ne!(first_gen, second_gen);
 
-        connection_ended(&core.devices, "phone", first_gen, None).await;
+        connection_ended(&core.devices, "phone", first_gen, None, StreamEnd::ByPeer).await;
         assert!(core.devices.lock().await.get("phone").unwrap().connected, "the old connection's end is not the device's");
 
-        connection_ended(&core.devices, "phone", second_gen, None).await;
+        connection_ended(&core.devices, "phone", second_gen, None, StreamEnd::ByPeer).await;
         let events = core.get_events(Some("phone"), None).await.unwrap();
         assert!(!core.devices.lock().await.get("phone").unwrap().connected);
         // One `connected` (the second connect replaced a live link: no

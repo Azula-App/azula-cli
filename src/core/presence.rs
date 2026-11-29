@@ -208,7 +208,10 @@ mod tests {
         assert!(matches!(link.next_frame().await, Some(Frame::Token { delta, .. }) if delta == "queued while away"));
 
         eventually("the device to read as connected", WITHIN, || async { is_connected(&core, "phone").await }).await;
-        assert!(!mailbox::has_pending("phone"), "the flush clears the mailbox");
+        // The redial had no send behind it; the flushed mail is cleared in the
+        // background once the connection outlives its admission window (a
+        // refused one keeps it: `delivery`'s tests).
+        eventually("the flushed mail to be cleared", WITHIN, || async { !mailbox::has_pending("phone") }).await;
         assert_eq!(core.get_events(Some("phone"), Some(5)).await.unwrap(), vec![connected("phone")]);
 
         drop(core);

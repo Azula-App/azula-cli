@@ -88,13 +88,40 @@ impl PhoneLink {
     }
 }
 
+/// How a [`PhoneStub`] treats each connection it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StubMode {
+    /// Accept the stream and hold it, handing it to the test — an app that
+    /// admitted the session.
+    Hold,
+    /// Close every connection on arrival, before any stream — a phone that
+    /// refuses the session over and over at the QUIC level.
+    Refuse,
+    /// What the azula app does with a session it will not admit: read the first
+    /// frame (`Hello`), then finish its own send half and never read again,
+    /// leaving the connection and its receive half alive. The app's
+    /// `ConnectService.handleStrangerConnection` (LLM ALPN, a session whose root
+    /// is not a contact) and `InviteService.enqueuePending` (CHAT ALPN, a
+    /// request already pending) both end in `IrohP2pStream.close()`, which is
+    /// `IrohStream.finish()` and nothing else; the receive half and the
+    /// connection linger until the Kotlin object is garbage-collected.
+    ///
+    /// The delay stands in for the network round trip plus the app's own
+    /// processing between reading `Hello` and closing: on localhost the close
+    /// would otherwise land within microseconds, which no real phone manages
+    /// (the 2026-11-29 hardware evidence put it at about 60 ms after connect).
+    FinishAfterHello(Duration),
+    /// What a relay or a peer bridge does with a session it will not admit:
+    /// read the first frame, then close the whole connection (after the same
+    /// stand-in delay).
+    CloseAfterHello(Duration),
+}
+
 #[derive(Clone, Debug)]
 struct StubHandler {
     accepted: Arc<AtomicUsize>,
     links: mpsc::UnboundedSender<PhoneLinkParts>,
-    /// Close every connection on arrival instead of holding it — a phone that
-    /// refuses the session over and over.
-    refuse: bool,
+    mode: StubMode,
 }
 
 type PhoneLinkParts = (Connection, SendStream, RecvStream);
@@ -102,15 +129,35 @@ type PhoneLinkParts = (Connection, SendStream, RecvStream);
 impl ProtocolHandler for StubHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         self.accepted.fetch_add(1, SeqCst);
-        if self.refuse {
+        if self.mode == StubMode::Refuse {
             connection.close(0u32.into(), b"refused");
             return Ok(());
         }
-        let (send, recv) = connection.accept_bi().await.map_err(|e| AcceptError::from_boxed(e.into()))?;
-        let _ = self.links.send((connection.clone(), send, recv));
-        // Holding the connection open is the handler's job: it closes when this returns.
-        connection.closed().await;
-        Ok(())
+        let (mut send, recv) = connection.accept_bi().await.map_err(|e| AcceptError::from_boxed(e.into()))?;
+        match self.mode {
+            StubMode::FinishAfterHello(delay) | StubMode::CloseAfterHello(delay) => {
+                let mut reader = BufReader::new(recv);
+                let _hello = read_frame(&mut reader).await;
+                tokio::time::sleep(delay).await;
+                if matches!(self.mode, StubMode::CloseAfterHello(_)) {
+                    connection.close(0u32.into(), b"not admitted");
+                    return Ok(());
+                }
+                let _ = send.finish();
+                // Keep the receive half (unread) and the connection alive, as
+                // the app's lingering stream object does, until the session
+                // goes away.
+                connection.closed().await;
+                drop(reader);
+                Ok(())
+            }
+            _ => {
+                let _ = self.links.send((connection.clone(), send, recv));
+                // Holding the connection open is the handler's job: it closes when this returns.
+                connection.closed().await;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -146,8 +193,20 @@ impl PhoneStub {
     /// Start answering on `LLM_ALPN`. With `refuse`, every connection is closed
     /// the moment it arrives.
     pub(crate) fn listen(&mut self, refuse: bool) {
-        let handler = StubHandler { accepted: self.accepted.clone(), links: self.links_tx.clone(), refuse };
+        self.listen_mode(if refuse { StubMode::Refuse } else { StubMode::Hold });
+    }
+
+    /// Start answering on `LLM_ALPN`, treating every connection per `mode`.
+    pub(crate) fn listen_mode(&mut self, mode: StubMode) {
+        let handler = StubHandler { accepted: self.accepted.clone(), links: self.links_tx.clone(), mode };
         self.router = Some(Router::builder(self.endpoint.clone()).accept(LLM_ALPN, handler).spawn());
+    }
+
+    /// As [`Self::bind`], answering per `mode` from the start.
+    pub(crate) async fn with_mode(mode: StubMode) -> Self {
+        let mut stub = Self::bind().await;
+        stub.listen_mode(mode);
+        stub
     }
 
     /// Connections accepted so far.

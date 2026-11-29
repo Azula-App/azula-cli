@@ -1287,3 +1287,46 @@ async fn a_phone_dialing_in_is_reported_connected_then_disconnected_then_connect
     phone_ep.close().await;
     crate::core::test_support::unisolate();
 }
+
+/// cli-send-delivery-truthfulness task 3.5: the MCP `send_message` tool goes
+/// through `core::send_message`, but its result mapping is its own — confirm
+/// it reports a refusal rather than assume it inherits one. A device that
+/// takes the connection and closes it without accepting the session (the
+/// app's behaviour for a session it will not admit) gets a successful call —
+/// the message is queued — whose text says it was not delivered, not `ok`.
+#[tokio::test]
+async fn send_message_tool_reports_a_refusal_as_not_delivered() {
+    use crate::core::test_support::{isolate, unisolate, PhoneStub, StubMode};
+
+    let _guard = crate::registry::ENV_TEST_LOCK.lock().await;
+    isolate("mcp_refused");
+
+    let stub = PhoneStub::with_mode(StubMode::FinishAfterHello(std::time::Duration::from_millis(60))).await;
+    let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+    let devices: DeviceMap = Arc::new(AsyncMutex::new(HashMap::new()));
+    devices.lock().await.insert("phone".to_string(), DeviceConn::new(stub.ticket.clone()));
+    let bridge = AzulaBridge::new(
+        Arc::new(ep.clone()),
+        devices,
+        "127.0.0.1:0".to_string(),
+        "bridge-ticket".to_string(),
+        "Claude".to_string(),
+        20,
+        true,
+        "azd-test-cert".to_string(),
+        None,
+    );
+
+    let result = bridge
+        .send_message(Parameters(SendMessageArgs { device: "phone".to_string(), text: "hello?".to_string() }))
+        .await
+        .expect("a refusal is not a protocol error");
+    assert!(!result.is_error.unwrap_or(false), "a refused message is queued, so the call succeeds: {result:?}");
+    let text: String = result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect();
+    assert!(text.starts_with("not delivered: 'phone'"), "{text}");
+    assert!(mailbox::has_pending("phone"), "and the message is queued for later delivery");
+
+    ep.close().await;
+    stub.shutdown().await;
+    unisolate();
+}
