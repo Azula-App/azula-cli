@@ -65,6 +65,42 @@ write_files:
       StandardError=journal
       [Install]
       WantedBy=multi-user.target
+  - path: /etc/systemd/system/azula-cpus.service
+    content: |
+      [Unit]
+      Description=azula: keep half the vCPUs online, leaving the phone's other cores free
+      Before=azula-guest.service
+      ConditionPathExists=/sys/devices/system/cpu/cpu1/online
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/bin/azula-cpus
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/bin/azula-cpus
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # AVF gives a VM one vCPU or one per phone core, nothing in between, and the
+      # host app asks for one per core. Keep the first half online: on the Pixel 10a
+      # a clean release build took as long on 4 vCPUs as on 8 (azula-docs
+      # compute-host-performance 3.7), and the phone keeps its other cores. An
+      # offline vCPU's host thread sleeps. Builds see the half through nproc.
+      n=0
+      for c in /sys/devices/system/cpu/cpu[0-9]*; do n=$((n + 1)); done
+      keep=$(( (n + 1) / 2 ))
+      for c in /sys/devices/system/cpu/cpu[0-9]*; do
+        i=${c##*cpu}
+        [ -w "$c/online" ] || continue
+        if [ "$i" -lt "$keep" ]; then echo 1 > "$c/online"; else echo 0 > "$c/online"; fi
+      done
+      echo "AZULA-CPUS online=$(cat /sys/devices/system/cpu/online) of $n" > /dev/console
+  - path: /etc/default/grub.d/99-azula.cfg
+    content: |
+      # The phone can stop this VM at any moment (lmkd, a force-stop), which can leave
+      # the root filesystem with errors that the boot fsck's default preen mode won't
+      # fix, so the guest came up read-only. Let it repair them.
+      GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT fsck.repair=yes"
   - path: /etc/azula/job-env
     content: |
       HTTP_PROXY=http://127.0.0.1:3128
@@ -113,7 +149,10 @@ runcmd:
   # first boot. Masking it as well skips the unit on later boots.
   - [systemctl, mask, systemd-networkd-wait-online.service]
   - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, azula-cpus.service]
   - [systemctl, enable, --now, azula-vsock-proxy.service, azula-guest.service, azula-timesync.timer]
+  # fsck.repair=yes from the next boot on (99-azula.cfg above)
+  - [sh, -c, "update-grub >/dev/null 2>&1 || echo 'AZULA-SEED update-grub failed' > /dev/console"]
   - [systemctl, start, azula-timesync.service]
   - [systemctl, disable, --now, ssh.service, ssh.socket]
   - [systemctl, mask, --now, sshd-vsock.socket, sshd-unix-local.socket]
