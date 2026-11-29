@@ -90,12 +90,12 @@ pub(super) async fn run(args: VmArgs) -> Result<()> {
 
 async fn remote(op: &str, a: RemoteVmArgs) -> Result<()> {
     let token = require_token(&a.token);
-    let (ep, session) = match open_session(&token).await {
+    let (dialer, session) = match open_session(&token).await {
         Ok(x) => x,
         Err(f) => die(f.exit_code(), &f.message()),
     };
     let result = client::vm_op(session, op, a.name.as_deref(), a.force).await;
-    close_quietly(ep).await;
+    close_quietly(&dialer).await;
     let vms = match result {
         Ok(v) => v,
         Err(f) => die(f.exit_code(), &f.message()),

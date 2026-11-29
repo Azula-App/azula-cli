@@ -172,6 +172,8 @@ Client verbs (any OS). Token from `--token`, else `AZULA_COMPUTE_TOKEN`. VM: `--
   `compute serve` running and the Mac awake?, is the grant revoked/expired?, does the token's
   host id match `azula compute grants` on the Mac?).
 - `azula vm start|stop|status [NAME] [--force] [--json]` via the broker.
+- `azula compute session start [--idle 10m]`, `azula compute session status [--all] [--json]`,
+  `azula compute session stop [--all]` — the opt-in session helper (§7.1).
 
 **Testing.** `AZULA_COMPUTE_FAULT=drop-after:<N>` (deliberately not in `--help`) makes a client
 abruptly drop its connection once per process, after it has written N bytes of job output (or
@@ -192,7 +194,73 @@ Client exit codes:
   `size_mismatch`, `digest_mismatch`, `io_error`); `125` broker errors; `255` transport
   failure after the reconnect window.
 - logs/jobs/cancel/doctor/vm: `0`, `1` (`not_found`, a doctor stage failed), `125`, `255`.
+- session: `start` exits 0 once the helper is ready or one already runs, else as a request
+  would (`125` refused, `255` unreachable, `1` a local setup failure); `status` exits 1 when no
+  helper runs for the grant; `stop` exits 0.
 - Error messages go to stderr prefixed `azula:`.
+
+### 7.1 Session helper (`azula compute session`)
+
+A command that starts in a fresh shell (as each of an agent's Bash calls does) binds an
+endpoint and registers with the relay before it can dial: about 1.1 s over n0's relays, where
+an endpoint that is already up needs about 0.4 s for the whole request. `session start` starts
+a helper that keeps one such endpoint for the token's grant. Every later client command with
+that token (all but `doctor`) finds it and goes through it, with no flag or variable.
+`bench_session_helper` (an ignored test in `src/compute/tests.rs`) times the real binary: on
+2026-11-29, relay-only through n0's usw1 relay from a Mac, `exec -- echo hi` took a median
+363 ms per command without a helper and 196 ms through one; with direct paths allowed, 321 ms
+and 51 ms.
+
+- **Start.** `session start` runs `azula compute session helper --idle <d>` (hidden) in a
+  session of its own (`setsid`: no terminal, out of the shell's process group), hands it the
+  token on stdin (never argv; `AZULA_COMPUTE_TOKEN` is removed from its environment) and waits
+  for one JSON line on its stdout. The helper takes `<grant>.lock` (`flock`), binds an endpoint
+  as a command would (homed on the token's relay, dialing while it registers), sends `hello`
+  and `ping` to the broker, listens on `<grant>.sock`, reports, and points stdin and stdout at
+  `/dev/null`. So `start` returns once the grant is known to work and the endpoint is on the
+  relay with a path to the host, and a refused or unreachable grant fails `start` as it would
+  fail a command. It prints `session helper for grant g_… running: pid N, socket …, exits after
+  10m idle`. A second `start` for the grant prints `… already running: …` and exits 0.
+- **Files.** `~/.azula/compute/sessions/` (under `AZULA_COMPUTE_DIR` when set), mode 0700,
+  holding `<grant id>.sock` (0600) and `<grant id>.lock`. The grant id is not secret. The token
+  lives only in the helper's memory: never on disk, in argv or in logs. The helper sets umask
+  077 and disables core dumps (on Linux it also makes itself non-dumpable).
+- **Finding it.** Before binding anything, a command checks that the directory is a real
+  directory owned by its uid with no group or other access, that `<grant id>.sock` is a socket
+  (not a symlink) owned by its uid with no group or other access, that the process at the other
+  end runs as its uid (`SO_PEERCRED` / `getpeereid`), and that it answers `session_status` for
+  this grant. If any of that fails (no socket, `ECONNREFUSED` from a dead helper's leftover
+  socket, wrong owner or mode, another grant), the command binds and dials as before, silently
+  and at once. The helper also drops connections from other uids.
+- **Each request.** The command connects again and sends `session_hello` with the grant id and
+  a proof (SHA-256 over a fixed label, the grant id and the secret), which the helper compares
+  with its own; a mismatch gets `session_refused`, and the command dials directly. The helper
+  then dials the broker from its endpoint, sends `hello` with the token, and passes on the
+  broker's answer: its `welcome`, after which it splices bytes both ways; its `error` as is; or
+  `session_error` with the transport failure (the command treats that as it treats a failed
+  dial). Every request is a broker connection of its own, authenticated on its own, so the
+  broker sees an ordinary client and §5's expiry and revocation apply unchanged. The end of the
+  broker's stream ends the command's. A command closing its socket (it never half-closes while
+  it waits for an answer) finishes the broker stream, lets it be acknowledged (up to 2 s) and
+  closes the connection, as the command's own close would. Reconnects, `AZULA_COMPUTE_FAULT`
+  and exit codes work as without a helper: a reconnect is one more request, through the helper
+  if it is still there and directly if not.
+- **End.** The helper exits after `--idle` (default 10m) with no request in flight; when the
+  broker answers `unauthorized` or closes one of its connections as `revoked`/`expired`, or the
+  grant's `expires` from `welcome` passes; on `session stop`; and on SIGTERM, SIGINT or SIGHUP.
+  It removes its socket and ends the requests still in flight (their commands reconnect
+  directly). A helper killed outright leaves its socket behind: commands pass it over, and
+  `session status` and `start` remove it once nothing holds the lock.
+- `session status` prints the token's helper (pid, socket, idle limit, requests served and in
+  flight, idle for); `--all` lists every helper in the directory and needs no token; `--json`
+  prints the object (`null` if none) or array. `session stop` asks the helper to stop and waits
+  until it has let go of the lock; `--all` stops them all.
+
+Local protocol: §1 frames on the socket, each with `"v":1`.
+- → `{"t":"session_status"}` ← `{"t":"session_info","grant","pid","socket","idle_limit_s","idle_s","active","served","uptime_s","expires","version"}`.
+- → `{"t":"session_stop"}` ← `{"t":"session_stopping","pid"}`.
+- → `{"t":"session_hello","grant","proof"}` ← the broker's `welcome` (then raw bytes both ways)
+  or `error`; `{"t":"session_error","msg"}`; or `{"t":"session_refused"}`.
 
 ## 8. VM manager (inside `compute serve`)
 

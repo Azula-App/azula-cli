@@ -316,6 +316,7 @@ azula compute grant --vm build --label claude-code   # prints AZULA_COMPUTE_TOKE
 
 # in the sandbox, with AZULA_COMPUTE_TOKEN set
 azula compute doctor --vm build
+azula compute session start                # optional: later commands skip ~1 s of setup each
 azula compute exec -- uname -a             # argv runs directly; exit code passes through
 azula compute push -r ./src work/src && azula compute exec --cwd work/src -- make
 azula compute pull work/src/out/app ./app  # SHA-256 verified, atomic, resumable

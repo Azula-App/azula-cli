@@ -25,6 +25,7 @@ use super::client::{self, AttachRequest, Dialer, Event, ExecRequest, Failure, Fa
 use super::frame::{read_frame, write_frame, Frame};
 use super::grants::{GrantStore, MintOptions, Token, OP_ADMIN, OP_EXEC, OP_VM};
 use super::local::{AttachOpts, LocalBackend};
+use super::session;
 use super::transfer::{self, CommitFs, OsFs, PullOptions, PushOptions, TransferError, TransferStore};
 use super::vm::{VmBackend, VmError, VmInfo, VmState};
 use super::ALPN;
@@ -1699,7 +1700,7 @@ async fn push_fails_as_it_did_when_it_hashed_first_and_leaves_no_session() {
     assert_eq!(err.exit_code(), 125);
     assert_eq!(stub.refused.load(SeqCst), 1, "asked once");
     stub.settles().await;
-    d.ep.close().await;
+    d.close().await;
     let err = transfer::push(&d, &store, good.to_str().unwrap(), "x", &opts, &mut |_, _| {}).await.unwrap_err();
     assert!(matches!(err, TransferError::Transport(_)), "{err:?}");
     assert!(store.is_empty(), "no transfer was begun");
@@ -1836,6 +1837,367 @@ async fn a_delivered_response_ends_the_wait_at_once() {
     let begin = tokio::time::Instant::now();
     delivered_by(std::future::ready(()), || 0, Duration::from_secs(10)).await;
     assert_eq!(begin.elapsed().as_secs(), 0);
+}
+
+// --- the session helper ------------------------------------------------------------------------
+
+/// A directory for helper sockets, not yet there (the helper makes it, 0700).
+/// Short, for the length limit on socket paths.
+fn session_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("azs{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// A helper for `t`'s grant, on an endpoint of its own, serving from `dir`.
+async fn start_helper(h: &Harness, t: &Token, dir: &Path, idle: Duration) -> tokio::task::JoinHandle<session::Exit> {
+    let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+    let helper = session::Helper::prepare(Dialer::new(ep, h.broker_ep.addr(), t.clone()), dir, idle).await.unwrap();
+    tokio::spawn(helper.run())
+}
+
+impl Harness {
+    /// A dialer that goes through `dir`'s helper for `t`, and dials directly when it is not there.
+    async fn via_helper(&self, t: &Token, dir: &Path) -> Dialer {
+        let route = session::Route::probe(dir, t).await.expect("a running helper");
+        self.dialer(t).with_helper(route)
+    }
+}
+
+async fn served(dir: &Path, t: &Token) -> u64 {
+    session::status(dir, &t.grant).await.expect("a running helper").served
+}
+
+/// Whether a session from `d` came through a helper.
+async fn through_helper(d: &Dialer) -> bool {
+    let s = d.session().await.unwrap();
+    let local = matches!(s.conn, client::Conn::Local(_));
+    s.conn.close(0u32.into(), b"done");
+    local
+}
+
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_helper_serves_exec_attach_jobs_and_transfers() {
+    let h = Harness::new("sserve").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("serve");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let sock = session::socket_path(&dir, &t.grant);
+    assert_eq!((mode_of(&dir), mode_of(&sock)), (0o700, 0o600));
+    let info = session::status(&dir, &t.grant).await.unwrap();
+    assert_eq!((info.pid, info.idle_limit_s, info.served, info.active), (std::process::id(), 60, 0, 0));
+    let d = h.via_helper(&t, &dir).await;
+
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(req(&["echo", "hi"])), None, rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    assert_eq!(stdout_of(&events), b"hi\n");
+    assert_eq!(stderr_of(&events), b"warn");
+
+    // Stdin, across many frames.
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 256) as u8).collect();
+    let mut r = req(&["cat"]);
+    r.stdin = true;
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(r), Some(data.clone()), rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    assert_eq!(stdout_of(&events), data);
+
+    // Detach, then attach from the start.
+    let mut r = req(&["chatty", "20"]);
+    r.detach = true;
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(r), None, rx, fast()).await;
+    assert!(matches!(out, Outcome::Detached { by_interrupt: false, .. }), "{out:?}");
+    let job = JobRef::parse(&job_ref_of(&events)).unwrap();
+    let (_tx, rx) = mpsc::channel(1);
+    let attach = AttachRequest { vm: job.vm.clone(), job: job.id.clone(), follow: true, ..Default::default() };
+    let (out, events) = h.run_with(&d, Start::Attach(attach), None, rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    assert_eq!(stdout_of(&events).len(), 20_000);
+
+    // A one-shot request.
+    let (_, jobs) = client::list_jobs(d.session().await.unwrap(), Some("a"), false).await.unwrap();
+    assert_eq!(jobs.len(), 3);
+
+    // Files, both ways.
+    let files = tmpdir("sserve");
+    let store = TransferStore::new(files.join("transfers.json"));
+    let src = files.join("app.bin");
+    let blob = pattern(1_300_000);
+    std::fs::write(&src, &blob).unwrap();
+    let res = transfer::push(&d, &store, src.to_str().unwrap(), "out/app.bin", &PushOptions { policy: fast(), ..Default::default() }, &mut |_, _| {}).await.unwrap();
+    assert_eq!(res.sha256, sha_hex(&blob));
+    assert_eq!(h.fake.files.lock().unwrap()["out/app.bin"].0, blob);
+    let back = files.join("back.bin");
+    let res = transfer::pull(&d, &store, "out/app.bin", back.to_str().unwrap(), &PullOptions { policy: fast(), ..Default::default() }, &mut |_, _| {}).await.unwrap();
+    assert_eq!(res.sha256, sha_hex(&blob));
+    assert_eq!(std::fs::read(&back).unwrap(), blob);
+
+    // A broker error after `welcome` comes back as it is.
+    let mut r = req(&["echo"]);
+    r.vm = Some("other".into());
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, _) = h.run_with(&d, Start::Exec(r), None, rx, fast()).await;
+    assert!(matches!(&out, Outcome::Error { code, .. } if code == "forbidden"), "{out:?}");
+    assert_eq!(out.exit_code(), 125);
+
+    assert_eq!(served(&dir, &t).await, 8, "every session went through the helper");
+    assert_eq!(session::stop(&dir, &t.grant).await.unwrap().grant, t.grant);
+    assert_eq!(helper.await.unwrap(), session::Exit::Stopped);
+    assert!(!sock.exists(), "the socket goes with the helper");
+    assert!(session::Route::probe(&dir, &t).await.is_none());
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_grant_ends_the_helper_and_commands_are_refused_as_before() {
+    let h = Harness::new("srevoke").await;
+    h.fake.set_running("a");
+    let dir = session_dir("revoke");
+
+    // Revoked mid-stream: the broker cuts the connection, the helper stops, and
+    // the reconnect is refused just as it is without a helper.
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let d = h.via_helper(&t, &dir).await;
+    let (store, grant, fake) = (h.store.clone(), t.grant.clone(), h.fake.clone());
+    tokio::spawn(async move {
+        eventually("job start", || fake.new_jobs.load(SeqCst) == 1).await;
+        store.revoke(&grant, false).unwrap();
+    });
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, _) = h.run_with(&d, Start::Exec(req(&["sleep", "600"])), None, rx, fast()).await;
+    assert!(matches!(&out, Outcome::Error { code, .. } if code == "unauthorized"), "{out:?}");
+    assert_eq!(out.exit_code(), 125);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), helper).await.unwrap().unwrap(), session::Exit::GrantEnded);
+    assert!(!session::socket_path(&dir, &t.grant).exists());
+    assert!(session::Route::probe(&dir, &t).await.is_none(), "the next command dials directly");
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, _) = h.run_with(&d, Start::Exec(req(&["echo", "x"])), None, rx, fast()).await;
+    assert!(matches!(&out, Outcome::Error { code, .. } if code == "unauthorized"), "{out:?}");
+
+    // Revoked while idle: the next session is refused, and the helper stops.
+    let t2 = h.mint(&[OP_EXEC], &["a"]);
+    let helper = start_helper(&h, &t2, &dir, Duration::from_secs(60)).await;
+    let d2 = h.via_helper(&t2, &dir).await;
+    h.store.revoke(&t2.grant, false).unwrap();
+    let err = d2.session().await.err().expect("refused");
+    assert_eq!(err, Failure::Broker { code: "unauthorized".into(), msg: "unauthorized".into() });
+    assert_eq!(err.exit_code(), 125);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), helper).await.unwrap().unwrap(), session::Exit::GrantEnded);
+
+    // And none starts for a grant the broker refuses.
+    let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+    match session::Helper::prepare(Dialer::new(ep, h.broker_ep.addr(), t2.clone()), &dir, Duration::from_secs(60)).await {
+        Err(session::StartError::Broker(f)) => assert_eq!(f.exit_code(), 125, "{f:?}"),
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(!session::socket_path(&dir, &t2.grant).exists());
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_helper_is_passed_over_without_delay() {
+    let h = Harness::new("sdead").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("dead");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let d = h.via_helper(&t, &dir).await;
+    // Killed: nothing cleans up, and its socket stays with nobody listening.
+    helper.abort();
+    let _ = helper.await;
+    let sock = session::socket_path(&dir, &t.grant);
+    assert!(sock.exists());
+    let started = Instant::now();
+    assert!(session::Route::probe(&dir, &t).await.is_none());
+    assert!(!through_helper(&d).await, "a command that found it earlier dials directly");
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(req(&["echo", "hi"])), None, rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    assert_eq!(stdout_of(&events), b"hi\n");
+    // `session status` and `start` clear it away, since no helper holds the grant.
+    session::clear_stale(&dir, &t.grant);
+    assert!(!sock.exists());
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_sockets_that_fail_the_checks_are_passed_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let h = Harness::new("schecks").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let other = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("checks");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let sock = session::socket_path(&dir, &t.grant);
+    let d = h.via_helper(&t, &dir).await;
+    assert!(through_helper(&d).await);
+
+    // A socket others could use, or a directory they could enter.
+    set_mode(&sock, 0o666);
+    assert!(session::Route::probe(&dir, &t).await.is_none());
+    assert!(!through_helper(&d).await, "passed over");
+    set_mode(&sock, 0o600);
+    set_mode(&dir, 0o755);
+    assert!(session::Route::probe(&dir, &t).await.is_none());
+    assert!(!through_helper(&d).await, "passed over");
+    set_mode(&dir, 0o700);
+    assert!(through_helper(&d).await, "used again once private");
+
+    // Another grant's helper, linked or moved to this grant's name.
+    let theirs = session::socket_path(&dir, &other.grant);
+    std::os::unix::fs::symlink(&sock, &theirs).unwrap();
+    assert!(session::Route::probe(&dir, &other).await.is_none(), "a symlink");
+    std::fs::remove_file(&theirs).unwrap();
+    std::fs::rename(&sock, &theirs).unwrap();
+    assert!(session::status(&dir, &other.grant).await.is_none(), "it serves another grant");
+    assert!(session::Route::probe(&dir, &other).await.is_none());
+    std::fs::rename(&theirs, &sock).unwrap();
+
+    // The same grant id with another secret: the helper opens nothing for it,
+    // and the broker it then dials refuses it.
+    let mut forged = t.clone();
+    forged.secret = "A".repeat(43);
+    let fd = h.dialer(&forged).with_helper(session::Route::probe(&dir, &forged).await.expect("the grant id matches"));
+    let before = served(&dir, &t).await;
+    assert_eq!(fd.session().await.err(), Some(Failure::Broker { code: "unauthorized".into(), msg: "unauthorized".into() }));
+    assert_eq!(served(&dir, &t).await, before);
+    assert!(through_helper(&d).await, "and it goes on serving its own grant");
+
+    session::stop(&dir, &t.grant).await.unwrap();
+    assert_eq!(helper.await.unwrap(), session::Exit::Stopped);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_commands_run_at_once_through_one_helper() {
+    let h = Harness::new("stwo").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("two");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let d = h.via_helper(&t, &dir).await;
+    let (_tx1, rx1) = mpsc::channel(1);
+    let (_tx2, rx2) = mpsc::channel(1);
+    let both_in_flight = async {
+        for _ in 0..400 {
+            if session::status(&dir, &t.grant).await.is_some_and(|i| i.active == 2) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    };
+    let ((a, ea), (b, eb), seen) = tokio::join!(
+        h.run_with(&d, Start::Exec(req(&["chatty", "60"])), None, rx1, fast()),
+        h.run_with(&d, Start::Exec(req(&["chatty", "60"])), None, rx2, fast()),
+        both_in_flight,
+    );
+    let expected: Vec<u8> = (0..60usize).flat_map(|i| vec![(i % 251) as u8; 1000]).collect();
+    assert_eq!((a.exit_code(), b.exit_code()), (0, 0), "{a:?} {b:?}");
+    assert_eq!(stdout_of(&ea), expected);
+    assert_eq!(stdout_of(&eb), expected);
+    assert_ne!(job_ref_of(&ea), job_ref_of(&eb));
+    assert!(seen, "both were in flight at once");
+    assert_eq!(served(&dir, &t).await, 2);
+    session::stop(&dir, &t.grant).await.unwrap();
+    assert_eq!(helper.await.unwrap(), session::Exit::Stopped);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_and_resume_work_through_a_helper() {
+    let h = Harness::new("sfault").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("fault");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+
+    // An exec whose connection drops once, after 9 000 bytes of output.
+    let d = h.via_helper(&t, &dir).await.with_fault(Some(Fault::drop_after(9_000)));
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(req(&["chatty", "40"])), None, rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    let expected: Vec<u8> = (0..40usize).flat_map(|i| vec![(i % 251) as u8; 1000]).collect();
+    assert_eq!(stdout_of(&events), expected, "no repeated or missing stdout bytes");
+    let expected_err: Vec<u8> = (0..40).flat_map(|i| format!("e{i};").into_bytes()).collect();
+    assert_eq!(stderr_of(&events), expected_err);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Reconnecting { .. })).count(), 1);
+    assert_eq!(h.fake.new_jobs.load(SeqCst), 1, "the job ran once");
+    let reqs = h.fake.requests.lock().unwrap().clone();
+    let attach = reqs.iter().find(|r| r["t"] == "attach").expect("reattached");
+    assert!(attach["stdout_off"].as_u64().unwrap() >= 9_000, "{attach}");
+
+    // A push whose connection drops mid-file resumes from the guest's part.
+    let files = tmpdir("sfault");
+    let store = TransferStore::new(files.join("transfers.json"));
+    let src = files.join("big.bin");
+    let data = pattern(2_000_000);
+    std::fs::write(&src, &data).unwrap();
+    let d = h.via_helper(&t, &dir).await.with_fault(Some(Fault::drop_after(100_000)));
+    let before = h.fake.put_offsets.lock().unwrap().len();
+    let res = transfer::push(&d, &store, src.to_str().unwrap(), "big.bin", &PushOptions { policy: fast(), ..Default::default() }, &mut |_, _| {}).await.unwrap();
+    let offs = h.fake.put_offsets.lock().unwrap()[before..].to_vec();
+    assert_eq!(offs.len(), 2, "two connections: {offs:?}");
+    assert!(offs[1] > 0, "the second resumed mid-file: {offs:?}");
+    assert_eq!(res.resumed_from, offs[1]);
+    assert_eq!(h.fake.files.lock().unwrap()["big.bin"].0, data);
+
+    assert_eq!(served(&dir, &t).await, 4, "both reconnected through the helper");
+    session::stop(&dir, &t.grant).await.unwrap();
+    assert_eq!(helper.await.unwrap(), session::Exit::Stopped);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helper_exits_when_idle_but_not_while_a_request_runs() {
+    let h = Harness::new("sidle").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let dir = session_dir("idle");
+    let idle = Duration::from_millis(400);
+    let helper = start_helper(&h, &t, &dir, idle).await;
+    let d = h.via_helper(&t, &dir).await;
+    // 200 x 5 ms of output: longer than the idle limit.
+    let started = Instant::now();
+    let (_tx, rx) = mpsc::channel(1);
+    let (out, events) = h.run_with(&d, Start::Exec(req(&["chatty", "200"])), None, rx, fast()).await;
+    assert_eq!(out.exit_code(), 0, "{out:?}");
+    assert_eq!(stdout_of(&events).len(), 200_000);
+    assert!(started.elapsed() > idle * 2, "{:?}", started.elapsed());
+    assert!(!helper.is_finished(), "a request in flight keeps it");
+    let ended = Instant::now();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), helper).await.unwrap().unwrap(), session::Exit::Idle);
+    assert!(ended.elapsed() < Duration::from_secs(3), "{:?}", ended.elapsed());
+    assert!(!session::socket_path(&dir, &t.grant).exists());
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_helper_per_grant_and_it_stops_when_the_grant_expires() {
+    let h = Harness::new("sexpiry").await;
+    let t = h.mint_for(&[OP_EXEC], &["a"], 2);
+    let dir = session_dir("expiry");
+    let helper = start_helper(&h, &t, &dir, Duration::from_secs(60)).await;
+    let ep = Endpoint::bind(presets::Minimal).await.unwrap();
+    match session::Helper::prepare(Dialer::new(ep, h.broker_ep.addr(), t.clone()), &dir, Duration::from_secs(60)).await {
+        Err(session::StartError::AlreadyRunning(Some(info))) => assert_eq!(info.grant, t.grant),
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), helper).await.unwrap().unwrap(), session::Exit::Expired);
+    assert!(session::status_all(&dir).await.is_empty());
+    h.shutdown().await;
 }
 
 // --- dialing before the relay is there -------------------------------------------------------
@@ -2025,4 +2387,82 @@ async fn bench_retained_endpoint() {
     }
     kept.close().await;
     let _ = router.shutdown().await;
+}
+
+/// What a session helper saves a command, as an agent's shell sees it: the
+/// real `azula` binary run once per command, `ROUNDS` times without a helper
+/// and as many through one (interleaved), against a broker in this process on
+/// n0's relays. Each command is `azula compute exec --quiet -- echo hi`.
+///
+/// `cargo build --release && cargo test --release --lib bench_session_helper -- --ignored --nocapture`,
+/// with `AZULA_RELAY_ONLY=1` to stay on the relay as from a cloud sandbox
+/// (`AZULA_BIN` names another binary).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measures over the internet, through n0's relays"]
+async fn bench_session_helper() {
+    const ROUNDS: usize = 20;
+    let exe = std::env::var_os("AZULA_BIN").map(PathBuf::from).unwrap_or_else(|| {
+        // target/<profile>/deps/azula-<hash> → target/<profile>/azula
+        std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("azula")
+    });
+    assert!(exe.is_file(), "build the binary first: {}", exe.display());
+    let fake = Fake::new("sbench");
+    fake.set_running("a");
+    let dir = tmpdir("sbench");
+    let store = GrantStore::new(dir.join("host"));
+    let broker = Broker::new(Arc::new(FakeBackend(fake)), store.clone(), "bench".into());
+    let broker_ep = client::bind_client(client::RELAY_TIMEOUT, None).await.unwrap();
+    let router = Router::builder(broker_ep.clone()).accept(ALPN, broker).spawn();
+    let (g, secret) = store.mint(&MintOptions { label: "t".into(), ttl: Duration::from_secs(3600), ops: vec![OP_EXEC.into()], vms: vec!["a".into()] }).unwrap();
+    let relay = broker_ep.addr().relay_urls().next().expect("a home relay").to_string();
+    let token = Token { host: broker_ep.id().to_string(), relay: relay.clone(), grant: g.id, secret }.encode();
+    // Commands that find the helper, and commands that can't.
+    let (with, without) = (dir.join("with"), dir.join("without"));
+
+    async fn azula(exe: &Path, compute_dir: &Path, token: &str, args: &[&str]) -> (f64, std::process::Output) {
+        let t = Instant::now();
+        let out = tokio::process::Command::new(exe)
+            .args(args)
+            .env("AZULA_COMPUTE_TOKEN", token)
+            .env("AZULA_COMPUTE_DIR", compute_dir)
+            .env_remove("AZULA_COMPUTE_FAULT")
+            .output()
+            .await
+            .unwrap();
+        (t.elapsed().as_secs_f64() * 1e3, out)
+    }
+    let exec = ["compute", "exec", "--quiet", "--vm", "a", "--", "echo", "hi"];
+    let ok = |what: &str, out: &std::process::Output| {
+        assert!(out.status.success(), "{what}: {out:?}");
+    };
+
+    let (_, out) = azula(&exe, &without, &token, &exec).await;
+    ok("warm-up", &out);
+    let (ms, out) = azula(&exe, &with, &token, &["compute", "session", "start", "--idle", "5m"]).await;
+    ok("session start", &out);
+    println!("session start: {ms:.0} ms: {}", String::from_utf8_lossy(&out.stdout).trim());
+    let (mut direct, mut helped) = (Vec::new(), Vec::new());
+    for _ in 0..ROUNDS {
+        for (dir, times) in [(&without, &mut direct), (&with, &mut helped)] {
+            let (ms, out) = azula(&exe, dir, &token, &exec).await;
+            ok("exec", &out);
+            assert_eq!(out.stdout, b"hi\n");
+            times.push(ms);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let (_, out) = azula(&exe, &with, &token, &["compute", "session", "status"]).await;
+    ok("session status", &out);
+    println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+    let (_, out) = azula(&exe, &with, &token, &["compute", "session", "stop"]).await;
+    ok("session stop", &out);
+    println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+
+    println!("relay {relay}, relay only: {}, {ROUNDS} commands each, wall-clock milliseconds per command", std::env::var_os("AZULA_RELAY_ONLY").is_some());
+    for (what, mut v) in [("without a helper", direct), ("through a helper", helped)] {
+        v.sort_by(f64::total_cmp);
+        println!("{what:>17}: median {:7.1}  min {:7.1}  max {:7.1}", v[v.len() / 2], v[0], v[v.len() - 1]);
+    }
+    let _ = router.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,20 +2,21 @@
 //!
 //! Host verbs (`serve`, `grant`, `grants`, `revoke`) run on Apple silicon
 //! macOS, and on Linux with `serve --local` (plus `local-setup`); client verbs (`exec`, `attach`, `logs`, `jobs`, `cancel`,
-//! `push`, `pull`, `doctor`) run anywhere. The `vm` noun lives in `vm_cmd`.
+//! `push`, `pull`, `doctor`, `session`) run anywhere. The `vm` noun lives in `vm_cmd`.
 //! Contract: `vm/BROKER.md` §5–§7.
 
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::compute::client::{self, AttachRequest, Dialer, Event, ExecRequest, Failure, JobRef, Outcome, Policy, Start};
 use crate::compute::grants::Token;
+use crate::compute::session;
 use crate::compute::transfer::{self, PullOptions, PushOptions, Transfer, TransferError, TransferStore};
 
 #[derive(Debug, Args)]
@@ -136,6 +137,65 @@ enum ComputeAction {
     /// and that the token works (token, bind, relay, dial, auth, broker, and
     /// with `--vm` the VM's worker). Reports the first failing stage.
     Doctor(DoctorArgs),
+    /// Client: keep a helper running in the background so that commands skip
+    /// connection setup. Without it each command spends about a second
+    /// binding an endpoint and reaching the relay. While a helper runs for the
+    /// token's grant, every `azula compute` command given that token uses it
+    /// (no flag or variable needed) and connects on its own again once it is
+    /// gone. Each command still gets its own authenticated connection to the
+    /// host. The helper exits after --idle without a request, when the grant
+    /// expires or is revoked, or on `session stop`.
+    #[command(after_help = "Examples:\n  azula compute session start\n  azula compute exec -- make test    # through the helper\n  azula compute session status\n  azula compute session stop")]
+    Session(SessionArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionArgs {
+    #[command(subcommand)]
+    action: SessionAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    /// Start the helper for the token's grant, and return once it is ready
+    /// (it has reached the host and the grant works). Prints one line with
+    /// its pid, socket and idle limit. If one is already running for the
+    /// grant, says so and leaves it be.
+    Start {
+        #[command(flatten)]
+        token: TokenArg,
+        /// Exit after this long without a request (`10m`, `1h`, `90s`).
+        #[arg(long, default_value = "10m", value_name = "DURATION", value_parser = parse_idle)]
+        idle: Duration,
+    },
+    /// Show the helper for the token's grant: pid, socket, idle limit and
+    /// requests served. Exits 1 if none is running.
+    Status {
+        #[command(flatten)]
+        token: TokenArg,
+        /// Every helper on this machine, whatever its grant (needs no token).
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable output: the helper as a JSON object (`null` if
+        /// none is running), or with --all an array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the helper for the token's grant. Commands still running through
+    /// it reconnect on their own.
+    Stop {
+        #[command(flatten)]
+        token: TokenArg,
+        /// Stop every helper on this machine (needs no token).
+        #[arg(long)]
+        all: bool,
+    },
+    /// The helper process itself, which `session start` runs (token on stdin).
+    #[command(hide = true)]
+    Helper {
+        #[arg(long, value_parser = parse_idle)]
+        idle: Duration,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -375,6 +435,10 @@ fn parse_mode(s: &str) -> Result<u32, String> {
     u32::from_str_radix(s.trim_start_matches("0o"), 8).map(|m| m & 0o777).map_err(|_| format!("invalid mode `{s}`: expected octal like 0644"))
 }
 
+fn parse_idle(s: &str) -> Result<Duration, String> {
+    crate::compute::grants::parse_duration(s).map_err(|e| e.to_string())
+}
+
 pub(super) async fn run(args: ComputeArgs) -> Result<()> {
     match args.action {
         #[cfg(target_os = "linux")]
@@ -399,6 +463,12 @@ pub(super) async fn run(args: ComputeArgs) -> Result<()> {
         ComputeAction::Push(a) => push(a).await,
         ComputeAction::Pull(a) => pull(a).await,
         ComputeAction::Doctor(a) => doctor(a).await,
+        ComputeAction::Session(a) => match a.action {
+            SessionAction::Start { token, idle } => session_start(&token, idle).await,
+            SessionAction::Status { token, all, json } => session_status(&token, all, json).await,
+            SessionAction::Stop { token, all } => session_stop(&token, all).await,
+            SessionAction::Helper { idle } => session_helper(idle).await,
+        },
     }
 }
 
@@ -419,21 +489,15 @@ pub(super) fn require_token(arg: &TokenArg) -> Token {
     }
 }
 
-/// Bind a client endpoint for `token`'s host.
+/// A dialer for `token`'s host: through the grant's session helper when one is
+/// running (it then binds an endpoint only if the helper goes away), else with
+/// an endpoint bound here and now.
 async fn make_dialer(token: &Token) -> Result<Dialer, Failure> {
-    let addr = token.addr().map_err(|e| Failure::Broker { code: "bad_request".into(), msg: e.to_string() })?;
-    let relay = client::token_relay(token);
-    // The token says which relay the host is on, so dial while we register there.
-    let bound = match &relay {
-        Some(url) => client::bind_client_unwaited(url.clone()).await,
-        None => client::bind_client(client::RELAY_TIMEOUT, None).await,
-    };
-    let ep = bound.map_err(|e| Failure::Transport(crate::endpoint::redact_credentials(&format!("{e:#}"))))?;
-    let dialer = Dialer::new(ep, addr, token.clone()).with_fault(client::Fault::from_env());
-    Ok(match relay {
-        Some(url) => dialer.with_unwaited_relay(url),
-        None => dialer,
-    })
+    let fault = client::Fault::from_env();
+    if let Some(route) = session::Route::probe(&session::sessions_dir(), token).await {
+        return Ok(Dialer::lazy(token)?.with_helper(route).with_fault(fault));
+    }
+    Ok(Dialer::bind(token).await?.with_fault(fault))
 }
 
 async fn dialer_or_die(arg: &TokenArg) -> Dialer {
@@ -444,20 +508,20 @@ async fn dialer_or_die(arg: &TokenArg) -> Dialer {
     }
 }
 
-/// Bind a client endpoint and authenticate against the token's host.
-pub(super) async fn open_session(token: &Token) -> Result<(iroh::Endpoint, client::Session), Failure> {
+/// Authenticate against the token's host (directly or through a session helper).
+pub(super) async fn open_session(token: &Token) -> Result<(Dialer, client::Session), Failure> {
     let d = make_dialer(token).await?;
     match d.session().await {
-        Ok(s) => Ok((d.ep, s)),
+        Ok(s) => Ok((d, s)),
         Err(e) => {
-            d.ep.close().await;
+            close_quietly(&d).await;
             Err(e)
         }
     }
 }
 
-pub(super) async fn close_quietly(ep: iroh::Endpoint) {
-    let _ = tokio::time::timeout(Duration::from_secs(3), ep.close()).await;
+pub(super) async fn close_quietly(d: &Dialer) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), d.close()).await;
 }
 
 fn emit_json(v: &Value) {
@@ -520,7 +584,7 @@ async fn stream_job(dialer: Dialer, start: Start, stdin: bool, policy: Policy, p
     let stdin: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = if stdin { Some(Box::new(tokio::io::stdin())) } else { None };
     let mut on_event = |ev: &Event| printer.event(ev);
     let (outcome, _job) = client::run_job(&dialer, start, stdin, irx, policy, &mut on_event).await;
-    close_quietly(dialer.ep.clone()).await;
+    close_quietly(&dialer).await;
     let json = printer.json;
     match &outcome {
         Outcome::Detached { job, by_interrupt: false } if detach && !json => crate::outln!("{job}"),
@@ -642,7 +706,7 @@ async fn logs(args: LogsArgs) -> Result<()> {
         out_off = o0 + ob.len() as u64;
         err_off = e0 + eb.len() as u64;
         if !args.follow {
-            close_quietly(dialer.ep.clone()).await;
+            close_quietly(&dialer).await;
             std::process::exit(0);
         }
     }
@@ -661,12 +725,12 @@ fn fmt_age(secs: u64) -> String {
 
 async fn jobs(args: JobsArgs) -> Result<()> {
     let token = require_token(&args.token);
-    let (ep, session) = match open_session(&token).await {
+    let (dialer, session) = match open_session(&token).await {
         Ok(x) => x,
         Err(f) => die(f.exit_code(), &f.message()),
     };
     let res = client::list_jobs(session, args.vm.vm.as_deref(), args.all).await;
-    close_quietly(ep).await;
+    close_quietly(&dialer).await;
     let (vm, jobs) = match res {
         Ok(x) => x,
         Err(f) => die(f.exit_code(), &f.message()),
@@ -705,12 +769,12 @@ async fn jobs(args: JobsArgs) -> Result<()> {
 async fn cancel(args: CancelArgs) -> Result<()> {
     let r = parse_job_or_die(&args.job, &args.vm);
     let token = require_token(&args.token);
-    let (ep, session) = match open_session(&token).await {
+    let (dialer, session) = match open_session(&token).await {
         Ok(x) => x,
         Err(f) => die(f.exit_code(), &f.message()),
     };
     let res = client::cancel_job(session, &r, args.all).await;
-    close_quietly(ep).await;
+    close_quietly(&dialer).await;
     match res {
         Ok(state) => {
             crate::outln!("{}: {state}", args.job);
@@ -770,7 +834,7 @@ async fn push(args: PushArgs) -> Result<()> {
             Err(e) => Err(e),
         }
     };
-    close_quietly(dialer.ep.clone()).await;
+    close_quietly(&dialer).await;
     match result {
         Ok(()) => Ok(()),
         Err(e) => transfer_die(&e),
@@ -803,7 +867,7 @@ async fn pull(args: PullArgs) -> Result<()> {
             Err(e) => Err(e),
         }
     };
-    close_quietly(dialer.ep.clone()).await;
+    close_quietly(&dialer).await;
     match result {
         Ok(()) => Ok(()),
         Err(e) => transfer_die(&e),
@@ -830,6 +894,226 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
         emit_json(&json!({"ok": ok, "stages": items}));
     }
     std::process::exit(if ok { 0 } else { 1 });
+}
+
+// --- session helper --------------------------------------------------------
+
+/// How long `session start` waits for its helper to report: longer than the
+/// helper's own deadlines for reaching the host.
+const HELPER_START_WAIT: Duration = Duration::from_secs(75);
+
+/// `90s`, `10m`, `2h`: a whole number of the largest unit that fits.
+fn fmt_span(secs: u64) -> String {
+    match secs {
+        s if s > 0 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s > 0 && s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+fn describe_helper(i: &session::Info) -> String {
+    format!("pid {}, socket {}, exits after {} idle", i.pid, i.socket, fmt_span(i.idle_limit_s))
+}
+
+async fn session_start(arg: &TokenArg, idle: Duration) -> Result<()> {
+    let token = require_token(arg);
+    if !session::valid_grant(&token.grant) {
+        die(client::exit::BROKER_ERROR, &format!("the token's grant id `{}` cannot name a session", token.grant));
+    }
+    let dir = session::sessions_dir();
+    if let Some(info) = session::status(&dir, &token.grant).await {
+        crate::outln!("session helper for grant {} already running: {}", info.grant, describe_helper(&info));
+        return Ok(());
+    }
+    let text = arg.token.as_deref().unwrap_or_default().trim();
+    let report = match spawn_helper(text, idle).await {
+        Ok(r) => r,
+        Err(e) => die(1, &format!("could not start the session helper: {e:#}")),
+    };
+    let info = || serde_json::from_value::<session::Info>(report["info"].clone()).ok();
+    match (report["state"].as_str(), info()) {
+        (Some("ready"), Some(i)) => crate::outln!("session helper for grant {} running: {}", i.grant, describe_helper(&i)),
+        (Some("already"), Some(i)) => crate::outln!("session helper for grant {} already running: {}", i.grant, describe_helper(&i)),
+        (Some("already"), None) => crate::outln!("a session helper for grant {} is already starting", token.grant),
+        _ => {
+            let code = report["exit"].as_i64().map(|c| c as i32).unwrap_or(1);
+            die(code, report["msg"].as_str().unwrap_or("the session helper failed to start"));
+        }
+    }
+    Ok(())
+}
+
+/// Run `azula compute session helper` in a session of its own (no terminal,
+/// out of this shell's process group), hand it the token on stdin (never its
+/// command line or environment), and wait for the one line it reports.
+async fn spawn_helper(token_text: &str, idle: Duration) -> Result<Value> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let exe = std::env::current_exe().context("finding the azula binary")?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["compute", "session", "helper", "--idle", &format!("{}s", idle.as_secs())])
+        .env_remove("AZULA_COMPUTE_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: setsid(2) is async-signal-safe, and it is all that runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = cmd.spawn().context("running the helper")?;
+    let mut stdin = child.stdin.take().context("no stdin for the helper")?;
+    stdin.write_all(format!("{token_text}\n").as_bytes()).await.context("handing the helper its token")?;
+    drop(stdin);
+    let mut out = tokio::io::BufReader::new(child.stdout.take().context("no stdout from the helper")?);
+    let mut line = String::new();
+    match tokio::time::timeout(HELPER_START_WAIT, out.read_line(&mut line)).await {
+        Ok(Ok(n)) if n > 0 => serde_json::from_str(&line).context("reading the helper's report"),
+        Ok(_) => anyhow::bail!("it exited without saying why"),
+        Err(_) => {
+            let _ = child.start_kill();
+            anyhow::bail!("it was not ready within {}s", HELPER_START_WAIT.as_secs())
+        }
+    }
+}
+
+/// The helper process: read the token from stdin, get ready, report one JSON
+/// line on stdout, let go of stdin and stdout, and serve until it is done.
+async fn session_helper(idle: Duration) -> Result<()> {
+    fn report(v: Value) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{v}");
+        let _ = out.flush();
+    }
+    fn fail(code: i32, msg: &str) -> ! {
+        report(json!({"state": "failed", "exit": code, "msg": msg}));
+        std::process::exit(code)
+    }
+    harden_helper();
+    let mut text = String::new();
+    let _ = std::io::stdin().read_line(&mut text);
+    let token = Token::decode(text.trim()).unwrap_or_else(|e| fail(client::exit::BROKER_ERROR, &format!("{e:#}")));
+    drop(text);
+    // Don't keep the caller's working directory busy.
+    let dir = std::path::absolute(session::sessions_dir()).unwrap_or_else(|e| fail(1, &format!("the session directory: {e}")));
+    let _ = std::env::set_current_dir("/");
+    let dialer = Dialer::bind(&token).await.unwrap_or_else(|f| fail(f.exit_code(), &f.message()));
+    let helper = match session::Helper::prepare(dialer.clone(), &dir, idle).await {
+        Ok(h) => h,
+        Err(e) => {
+            close_quietly(&dialer).await;
+            match e {
+                session::StartError::AlreadyRunning(info) => {
+                    report(json!({"state": "already", "info": info}));
+                    std::process::exit(0)
+                }
+                session::StartError::Broker(f) => fail(f.exit_code(), &f.message()),
+                session::StartError::Setup(m) => fail(1, &m),
+            }
+        }
+    };
+    report(json!({"state": "ready", "info": helper.info()}));
+    detach_stdio();
+    let stop = helper.stop_handle();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup())) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
+        }
+        stop.stop();
+    });
+    helper.run().await;
+    close_quietly(&dialer).await;
+    std::process::exit(0)
+}
+
+/// The helper keeps the token in memory only: no core dumps, no files anyone
+/// else can read, and (on Linux) no reading its memory through /proc.
+fn harden_helper() {
+    // SAFETY: plain syscalls that change only this process's settings.
+    unsafe {
+        libc::umask(0o077);
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
+/// Point stdin and stdout at /dev/null, so that `session start`'s caller (a
+/// shell capturing its output) isn't kept waiting on them.
+fn detach_stdio() {
+    use std::os::fd::AsRawFd;
+    if let Ok(null) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
+        // SAFETY: dup2(2) onto this process's own stdin and stdout.
+        unsafe {
+            libc::dup2(null.as_raw_fd(), 0);
+            libc::dup2(null.as_raw_fd(), 1);
+        }
+    }
+}
+
+async fn session_status(arg: &TokenArg, all: bool, json: bool) -> Result<()> {
+    let dir = session::sessions_dir();
+    if all {
+        let found = session::status_all(&dir).await;
+        if json {
+            emit_json(&serde_json::to_value(&found)?);
+        } else if found.is_empty() {
+            crate::outln!("no session helpers running");
+        } else {
+            crate::outln!("{:<16} {:>7} {:>6} {:>6} {:>9} {:>7}  SOCKET", "GRANT", "PID", "LIMIT", "IDLE", "IN FLIGHT", "SERVED");
+            for i in &found {
+                crate::outln!("{:<16} {:>7} {:>6} {:>6} {:>9} {:>7}  {}", i.grant, i.pid, fmt_span(i.idle_limit_s), fmt_age(i.idle_s), i.active, i.served, i.socket);
+            }
+        }
+        return Ok(());
+    }
+    let token = require_token(arg);
+    let Some(i) = session::status(&dir, &token.grant).await else {
+        session::clear_stale(&dir, &token.grant);
+        if json {
+            emit_json(&Value::Null);
+        } else {
+            crate::outln!("no session helper running for grant {}", token.grant);
+        }
+        std::process::exit(1);
+    };
+    if json {
+        emit_json(&serde_json::to_value(&i)?);
+    } else {
+        crate::outln!(
+            "session helper for grant {} running: {}; {} requests served, {} in flight, idle for {}",
+            i.grant,
+            describe_helper(&i),
+            i.served,
+            i.active,
+            fmt_age(i.idle_s)
+        );
+    }
+    Ok(())
+}
+
+async fn session_stop(arg: &TokenArg, all: bool) -> Result<()> {
+    let dir = session::sessions_dir();
+    let grants: Vec<String> = if all { session::status_all(&dir).await.into_iter().map(|i| i.grant).collect() } else { vec![require_token(arg).grant] };
+    if grants.is_empty() {
+        crate::outln!("no session helpers running");
+    }
+    for g in grants {
+        match session::stop(&dir, &g).await {
+            Some(i) => crate::outln!("stopped the session helper for grant {g} (pid {})", i.pid),
+            None => {
+                session::clear_stale(&dir, &g);
+                crate::outln!("no session helper running for grant {g}");
+            }
+        }
+    }
+    Ok(())
 }
 
 // --- host verbs ------------------------------------------------------------

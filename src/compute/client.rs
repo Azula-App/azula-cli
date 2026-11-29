@@ -3,22 +3,28 @@
 //! `logs`), `jobs`, `cancel`, `vm` operations and `doctor`. File transfer is in
 //! [`super::transfer`].
 //!
-//! Everything takes an already-bound iroh [`Endpoint`] and an
-//! [`EndpointAddr`] (bundled in a [`Dialer`]), so tests can dial a broker over
-//! local addresses; the CLI layer builds both from a token.
+//! Everything takes a [`Dialer`]: an iroh [`Endpoint`] (bound up front, or on
+//! first use) and an [`EndpointAddr`], so tests can dial a broker over local
+//! addresses; the CLI layer builds one from a token. A dialer can also go
+//! through a session helper ([`super::session`]), and then gets each
+//! [`Session`] over a local socket instead, falling back to dialing itself.
 
 use std::future::Future;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, OnceCell};
 
 use super::frame::{read_frame, write_frame, Frame};
 use super::grants::{parse_duration, Token};
@@ -176,7 +182,7 @@ pub(crate) fn transport(e: impl std::fmt::Display) -> Failure {
     Failure::Transport(redact_credentials(&e.to_string()))
 }
 
-fn error_failure(f: &Frame) -> Failure {
+pub(super) fn error_failure(f: &Frame) -> Failure {
     Failure::Broker { code: f.str_field("code").unwrap_or("internal").to_owned(), msg: f.str_field("msg").unwrap_or("").to_owned() }
 }
 
@@ -184,13 +190,90 @@ fn error_failure(f: &Frame) -> Failure {
 
 /// An authenticated connection: `hello` answered by `welcome`, ready for one request.
 pub struct Session {
-    pub conn: Connection,
-    pub send: SendStream,
-    pub recv: RecvStream,
+    pub conn: Conn,
+    pub send: SendHalf,
+    pub recv: RecvHalf,
     pub welcome: Frame,
 }
 
+/// What a [`Session`] runs over: its own iroh connection to the broker, or the
+/// local socket of a session helper ([`super::session`]) that spliced it to one.
+pub enum Conn {
+    Iroh(Connection),
+    /// A copy of the helper socket's descriptor, so that [`Conn::close`]
+    /// reaches the socket while its halves are elsewhere.
+    Local(Arc<OwnedFd>),
+}
+
+impl Conn {
+    /// End the session at once. Over a helper the socket is shut down both
+    /// ways, and the helper then closes its broker connection.
+    pub fn close(&self, code: VarInt, reason: &[u8]) {
+        match self {
+            Conn::Iroh(c) => c.close(code, reason),
+            Conn::Local(fd) => {
+                // SAFETY: shutdown(2) on a descriptor we own; it acts on the socket all its copies share.
+                unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+        }
+    }
+}
+
+/// The sending half of a [`Session`].
+pub enum SendHalf {
+    Iroh(SendStream),
+    Local(OwnedWriteHalf),
+}
+
+/// The receiving half of a [`Session`].
+pub enum RecvHalf {
+    Iroh(RecvStream),
+    Local(OwnedReadHalf),
+}
+
+// The iroh streams have inherent `poll_*` methods of their own, hence the
+// fully qualified calls.
+impl AsyncWrite for SendHalf {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            SendHalf::Iroh(s) => AsyncWrite::poll_write(Pin::new(s), cx, buf),
+            SendHalf::Local(s) => AsyncWrite::poll_write(Pin::new(s), cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            SendHalf::Iroh(s) => AsyncWrite::poll_flush(Pin::new(s), cx),
+            SendHalf::Local(s) => AsyncWrite::poll_flush(Pin::new(s), cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            SendHalf::Iroh(s) => AsyncWrite::poll_shutdown(Pin::new(s), cx),
+            SendHalf::Local(s) => AsyncWrite::poll_shutdown(Pin::new(s), cx),
+        }
+    }
+}
+
+impl AsyncRead for RecvHalf {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RecvHalf::Iroh(r) => AsyncRead::poll_read(Pin::new(r), cx, buf),
+            RecvHalf::Local(r) => AsyncRead::poll_read(Pin::new(r), cx, buf),
+        }
+    }
+}
+
 impl Session {
+    /// The iroh parts of a session this process dialed itself.
+    pub(super) fn into_iroh(self) -> Option<(Connection, SendStream, RecvStream, Frame)> {
+        match (self.conn, self.send, self.recv) {
+            (Conn::Iroh(c), SendHalf::Iroh(s), RecvHalf::Iroh(r)) => Some((c, s, r, self.welcome)),
+            _ => None,
+        }
+    }
+
     /// The grant's VM scope from `welcome`.
     pub fn grant_vms(&self) -> Vec<String> {
         self.welcome.header.get("vms").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
@@ -268,17 +351,68 @@ impl Policy {
 /// Everything needed to open sessions to one host.
 #[derive(Clone)]
 pub struct Dialer {
-    pub ep: Endpoint,
+    /// Bound up front ([`Dialer::new`], [`Dialer::bind`]) or on first use ([`Dialer::lazy`]).
+    ep: Arc<OnceCell<Endpoint>>,
     pub addr: EndpointAddr,
     pub token: Token,
     pub fault: Option<Arc<Fault>>,
     /// Set by [`Dialer::with_unwaited_relay`]: the relay, until a session has been opened.
     unwaited: Option<(iroh::RelayUrl, Arc<AtomicBool>)>,
+    /// Set by [`Dialer::with_helper`]: sessions go through it while it is there.
+    helper: Option<super::session::Route>,
 }
 
 impl Dialer {
     pub fn new(ep: Endpoint, addr: EndpointAddr, token: Token) -> Self {
-        Dialer { ep, addr, token, fault: None, unwaited: None }
+        Dialer { ep: Arc::new(OnceCell::new_with(Some(ep))), addr, token, fault: None, unwaited: None, helper: None }
+    }
+
+    /// A dialer for `token` that binds its endpoint, as [`Dialer::bind`]
+    /// would, only when a session first needs it.
+    pub fn lazy(token: &Token) -> Result<Self, Failure> {
+        let addr = token.addr().map_err(|e| Failure::Broker { code: "bad_request".into(), msg: e.to_string() })?;
+        let d = Dialer { ep: Arc::new(OnceCell::new()), addr, token: token.clone(), fault: None, unwaited: None, helper: None };
+        // The token says which relay the host is on, so dial while we register there.
+        Ok(match token_relay(token) {
+            Some(url) => d.with_unwaited_relay(url),
+            None => d,
+        })
+    }
+
+    /// A dialer for `token` with its endpoint bound now: homed on the token's
+    /// relay without waiting for it, or on n0's default map within
+    /// [`RELAY_TIMEOUT`] when the token names no relay.
+    pub async fn bind(token: &Token) -> Result<Self, Failure> {
+        let d = Self::lazy(token)?;
+        d.endpoint().await?;
+        Ok(d)
+    }
+
+    /// The endpoint, bound now if it wasn't yet.
+    pub async fn endpoint(&self) -> Result<&Endpoint, Failure> {
+        self.ep
+            .get_or_try_init(|| async {
+                let bound = match &self.unwaited {
+                    Some((relay, _)) => bind_client_unwaited(relay.clone()).await,
+                    None => bind_client(RELAY_TIMEOUT, None).await,
+                };
+                bound.map_err(|e| Failure::Transport(redact_credentials(&format!("{e:#}"))))
+            })
+            .await
+    }
+
+    /// Close the endpoint, if one was bound.
+    pub async fn close(&self) {
+        if let Some(ep) = self.ep.get() {
+            ep.close().await;
+        }
+    }
+
+    /// Open sessions through a session helper while it is there, and dial
+    /// directly (binding the endpoint then) when it is not.
+    pub fn with_helper(mut self, route: super::session::Route) -> Self {
+        self.helper = Some(route);
+        self
     }
 
     /// For an endpoint from [`bind_client_unwaited`]: sessions dial while it
@@ -294,10 +428,17 @@ impl Dialer {
     }
 
     pub async fn session(&self) -> Result<Session, Failure> {
+        if let Some(route) = &self.helper {
+            if let Some(opened) = route.open().await {
+                return opened;
+            }
+            tracing::debug!("no session helper answered; dialing directly");
+        }
+        let ep = self.endpoint().await?;
         let Some((relay, waiting)) = self.unwaited.as_ref().filter(|(_, w)| w.load(Ordering::Relaxed)) else {
-            return connect(&self.ep, self.addr.clone(), &self.token).await;
+            return connect(ep, self.addr.clone(), &self.token).await;
         };
-        let conn = dial_unwaited(&self.ep, self.addr.clone(), relay, RELAY_TIMEOUT, DIAL_TIMEOUT).await?;
+        let conn = dial_unwaited(ep, self.addr.clone(), relay, RELAY_TIMEOUT, DIAL_TIMEOUT).await?;
         waiting.store(false, Ordering::Relaxed);
         authenticate(conn, &self.token, AUTH_TIMEOUT).await
     }
@@ -394,7 +535,7 @@ pub async fn authenticate(conn: Connection, token: &Token, auth: Duration) -> Re
         Ok(Ok(Some(f))) => f,
     };
     match welcome.t() {
-        "welcome" => Ok(Session { conn, send, recv, welcome }),
+        "welcome" => Ok(Session { conn: Conn::Iroh(conn), send: SendHalf::Iroh(send), recv: RecvHalf::Iroh(recv), welcome }),
         "error" => Err(error_failure(&welcome)),
         other => Err(transport(format!("unexpected `{other}` frame from the broker"))),
     }

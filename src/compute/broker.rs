@@ -43,8 +43,8 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const FORWARDED: &[&str] = &["exec", "attach", "jobs", "cancel_job", "put", "get"];
 
 /// QUIC close codes the watcher uses (the reason text is `revoked`/`expired`).
-const CLOSE_REVOKED: u32 = 2;
-const CLOSE_EXPIRED: u32 = 3;
+pub(super) const CLOSE_REVOKED: u32 = 2;
+pub(super) const CLOSE_EXPIRED: u32 = 3;
 
 /// The broker: a grant store, a VM backend and the host's name.
 pub struct Broker<B: VmBackend> {

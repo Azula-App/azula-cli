@@ -11,6 +11,8 @@
 //! * [`vm`] — the [`vm::VmBackend`] trait the broker drives.
 //! * [`broker`] — `compute serve`: authenticate, authorize, splice.
 //! * [`client`] — the cross-platform `exec`/`doctor`/`vm` client.
+//! * [`session`] — `compute session`: the opt-in helper that keeps a client
+//!   endpoint between commands.
 //! * `vmmgr` — the real VM manager (macOS only).
 //! * `local` — the Linux/Android backend (`--local`): connects to a worker already
 //!   listening on a Unix socket (systemd-activated, or attached) and checks
@@ -28,6 +30,7 @@ pub mod grants;
 pub mod guest;
 pub mod out;
 pub mod seed;
+pub mod session;
 pub mod tarx;
 pub mod transfer;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
@@ -66,7 +69,8 @@ fn home() -> Option<PathBuf> {
 }
 
 /// `~/.azula/compute` (`AZULA_COMPUTE_DIR` overrides it, for tests): the host
-/// key, `grants.json`, `host.json` and `serve.lock`.
+/// key, `grants.json`, `host.json` and `serve.lock`; on a client,
+/// `transfers.json` and the session helpers' `sessions/`.
 pub fn compute_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("AZULA_COMPUTE_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
