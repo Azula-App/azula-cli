@@ -1,5 +1,7 @@
 [workspace]
 members = ["demos", "android-host-jni"]
+# patches/ holds vendored crates for [patch.crates-io], not workspace members.
+exclude = ["patches"]
 
 [workspace.lints.rust]
 unused_qualifications = "warn"
@@ -34,6 +36,7 @@ exclude = [
     "docker-compose.yml",
     ".dockerignore",
     "docs",
+    "patches",
     "vm",
 ]
 
@@ -90,3 +93,8 @@ libc = "0.2"
 # `azula compute push/pull -r`: directory trees travel as tar through exec; the
 # pull side extracts defensively (pure Rust; xattr support off).
 tar = { version = "0.4", default-features = false }
+
+# iroh 1.5.0 with the QAD-cache fix (n0-computer/iroh#4715); see patches/README.md.
+# `cargo publish` drops [patch], so the crates.io build of `azula` uses stock iroh.
+[patch.crates-io]
+iroh = { path = "patches/iroh-1.5.0" }
