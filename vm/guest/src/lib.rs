@@ -7,6 +7,8 @@ pub mod frame;
 pub mod fscreds;
 pub mod identity;
 pub mod jobs;
+pub mod portfwd;
+pub mod ports;
 pub mod server;
 pub mod sha256;
 pub mod stdin_queue;

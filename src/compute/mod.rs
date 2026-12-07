@@ -25,6 +25,7 @@ use std::path::PathBuf;
 
 pub mod broker;
 pub mod client;
+pub mod forward;
 pub mod frame;
 pub mod grants;
 pub mod guest;

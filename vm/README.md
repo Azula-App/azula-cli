@@ -47,6 +47,12 @@ for events.
 00 00 00 0e 00 00 00 02 7b 22 74 22 3a 22 73 74 64 6f 75 74 22 7d 68 69
 ```
 
+**The one exception: `tcp`.** After the worker's `connected` frame (2.9) a
+`tcp` stream carries raw bytes in both directions, not frames, like HTTP
+`CONNECT`. Frames carry everything else, including `tcp`'s own request and its
+`connected` or `error` reply. Each hop copies the bytes without parsing them,
+and a half-close (EOF) on one direction is passed on as a half-close.
+
 ## 2. Guest worker protocol (`azula-guest`, vsock port 1024)
 
 One request per connection; the first frame selects it. Only the broker can
@@ -86,7 +92,9 @@ never blocks it and never loses output that is still retained.
 
 ### 2.2 ping
 - → `{"t":"ping"}`
-- ← `{"t":"pong","worker":"azula-guest/<version>","proto":1,"hostname":"…","kernel":"<uname -r>","arch":"aarch64","user":"<run-as user>","jobs_running":0,"disk_free_mb":12345}`, then close.
+- ← `{"t":"pong","worker":"azula-guest/<version>","proto":1,"hostname":"…","kernel":"<uname -r>","arch":"aarch64","user":"<run-as user>","jobs_running":0,"disk_free_mb":12345,"features":["tcp","ports"]}`, then close.
+  `features` lists optional requests this worker answers (`tcp` and `ports`, 2.9 and
+  2.10). A worker without the field predates them; its answer to them is `bad_request`.
 
 ### 2.3 exec
 - → `{"t":"exec","owner":"g_…","idem":"<client uuid>","label":"…","argv":["cargo","test"],"cwd":"/home/azula/src","env":{"K":"V"},"stdin":false,"timeout_s":900,"attach":true,"cancel_on_disconnect":false}`
@@ -219,6 +227,43 @@ switched.
 In those VMs this does not confine the client: the job user has passwordless
 sudo, and put/get/attach/jobs are authorized exactly like exec. Nothing in this
 protocol can name a path on the host.
+
+### 2.9 tcp (reach a listener in the guest)
+- → `{"t":"tcp","port":8080}`. `port` is an integer 1..=65535, else `error` `bad_request`.
+  The broker adds `owner`; the worker ignores it here (every job runs as one uid, so
+  there is no boundary between grants).
+- The worker looks in `/proc/net/tcp` and `/proc/net/tcp6` for a socket in state LISTEN
+  on that port that belongs to the run-as user and is bound to a wildcard address
+  (`0.0.0.0`, `::`) or a loopback one (`127.0.0.0/8`, `::1`, v4-mapped `::ffff:127.x.x.x`).
+  Root listeners (the proxy shim on 3128, resolved on 127.0.0.53:53) and sockets bound to
+  any other address never match. It prefers an IPv4 entry to an IPv6 one, and connects to
+  `127.0.0.1` for a v4 wildcard, `::1` for a v6 wildcard, or the entry's own loopback
+  address. It never resolves a name and never connects off the box. Connect timeout 5 s.
+- ← `{"t":"connected","port":8080,"addr":"127.0.0.1"}`, then **raw bytes** both ways until
+  both sides are done (the exception in section 1). EOF from the requester is passed on
+  as a TCP half-close (`shutdown(SHUT_WR)`) to the listener; EOF from the listener
+  half-closes the connection to the requester. An I/O error on either side closes both.
+- ← or `{"t":"error","code":"not_listening","msg":"…"}` when nothing matches or the
+  connect fails (the OS error is in `msg`), `busy` when this worker already has 256 `tcp`
+  connections open, `bad_request` for a bad `port`. Then close.
+
+### 2.10 ports (list the listeners)
+- → `{"t":"ports","watch":false}` (`watch` is optional, default false). The listeners are
+  the ones `tcp` may reach (run-as user, wildcard or loopback, 2.9).
+- ← `{"t":"ports","ports":[{"port":8080,"addr":"0.0.0.0","inode":123456,"pid":1234,"cmd":"python3 -m http.server 8080","job":"j_0123456789abcdef"}]}`
+  One entry per listening socket (a server on both `0.0.0.0` and `::` gives two), sorted
+  by port, then address. `addr` is the textual IP; a v4-mapped address is shown as the
+  plain v4 one. `inode` is always there. `pid`, `cmd` and `job` are `null` when unknown:
+  the worker matches the socket's inode to a `/proc/<pid>/fd` link of the run-as user's
+  processes, takes `cmd` from `/proc/<pid>/cmdline` (NULs as spaces, at most 200
+  characters), and `job` from the running job whose process group is the pid's.
+  Attribution is best effort and only recomputed when the listener set changes.
+- `watch` false: one frame, then close. `watch` true: the frame at once, then another each
+  time the set of `(port, addr, inode)` changes, until the requester closes the
+  connection (the worker notices within 2 s) or a write fails. The worker polls once a
+  second, and only while at least one watcher is connected.
+- The broker forwards only the one-shot form (BROKER.md); `watch` is for a host that
+  talks to the worker directly.
 
 ## 3. Helper protocol (`azula-vm`)
 

@@ -95,6 +95,10 @@ struct Fake {
     last_stdin: Mutex<Vec<u8>>,
     /// Connections the fake worker accepted.
     conns: AtomicUsize,
+    /// What `ports` answers.
+    ports: Mutex<Vec<Value>>,
+    /// A worker from before `tcp`/`ports`: no pong features, `bad_request` for them.
+    old_worker: AtomicBool,
 }
 
 fn sha_hex(b: &[u8]) -> String {
@@ -195,10 +199,45 @@ async fn send(w: &mut OwnedWriteHalf, v: Value) -> bool {
 async fn guest_conn(fake: Arc<Fake>, s: UnixStream) {
     let (mut r, mut w) = s.into_split();
     let Ok(Some(first)) = read_frame(&mut r).await else { return };
+    if fake.old_worker.load(SeqCst) && matches!(first.t(), "tcp" | "ports") {
+        send(&mut w, json!({"t":"error","code":"bad_request","msg":"unknown request type"})).await;
+        return;
+    }
     match first.t() {
         "ping" => {
             let n = fake.running_jobs();
-            send(&mut w, json!({"t":"pong","worker":"fake/1","proto":1,"hostname":"fake-vm","kernel":"6.x","arch":"aarch64","user":"azula","jobs_running":n,"disk_free_mb":1234})).await;
+            let mut pong = json!({"t":"pong","worker":"fake/1","proto":1,"hostname":"fake-vm","kernel":"6.x","arch":"aarch64","user":"azula","jobs_running":n,"disk_free_mb":1234});
+            if !fake.old_worker.load(SeqCst) {
+                pong["features"] = json!(["tcp", "ports"]);
+            }
+            send(&mut w, pong).await;
+        }
+        "ports" => {
+            fake.requests.lock().unwrap().push(first.header_value());
+            let ports = fake.ports.lock().unwrap().clone();
+            send(&mut w, json!({"t":"ports","ports":ports})).await;
+        }
+        "tcp" => {
+            fake.requests.lock().unwrap().push(first.header_value());
+            let port = first.header.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(t) => {
+                    send(&mut w, json!({"t":"connected","port":port,"addr":"127.0.0.1"})).await;
+                    let (mut tr, mut tw) = t.into_split();
+                    let up = async {
+                        let _ = tokio::io::copy(&mut r, &mut tw).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tw).await;
+                    };
+                    let down = async {
+                        let _ = tokio::io::copy(&mut tr, &mut w).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+                    };
+                    tokio::join!(up, down);
+                }
+                Err(e) => {
+                    send(&mut w, json!({"t":"error","code":"not_listening","msg":format!("nothing listens on {port}: {e}")})).await;
+                }
+            }
         }
         "exec" => guest_exec(fake, first, r, w).await,
         "attach" => {
@@ -557,11 +596,25 @@ impl Harness {
 
     /// A broker over any backend; `fake` still serves the worker's socket.
     async fn with_backend<B: VmBackend>(tag: &str, fake: Arc<Fake>, backend: Arc<B>) -> Self {
+        Self::with_backend_features(tag, fake, backend, None).await
+    }
+
+    /// A broker that advertises `features` in `welcome`, as an older one would.
+    async fn with_features(tag: &str, features: &'static [&'static str]) -> Self {
+        let fake = Fake::new(tag);
+        let backend = Arc::new(FakeBackend(fake.clone()));
+        Self::with_backend_features(tag, fake, backend, Some(features)).await
+    }
+
+    async fn with_backend_features<B: VmBackend>(tag: &str, fake: Arc<Fake>, backend: Arc<B>, features: Option<&'static [&'static str]>) -> Self {
         let dir = std::env::temp_dir().join(format!("azg{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = GrantStore::new(&dir);
         let broker_ep = Endpoint::bind(presets::Minimal).await.unwrap();
-        let broker = Broker::with_watch_interval(backend, store.clone(), "testhost".into(), Duration::from_millis(150));
+        let mut broker = Broker::with_watch_interval(backend, store.clone(), "testhost".into(), Duration::from_millis(150));
+        if let Some(f) = features {
+            broker.advertise(f);
+        }
         let watcher = broker.spawn_watcher();
         let router = Router::builder(broker_ep.clone()).accept(ALPN, broker).spawn();
         let client_ep = Endpoint::bind(presets::Minimal).await.unwrap();
@@ -2465,4 +2518,364 @@ async fn bench_session_helper() {
     }
     let _ = router.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- tcp and ports ----------------------------------------------------------------------
+
+use super::forward::{self, Forwarder, Spec};
+
+/// A TCP server on an ephemeral loopback port that echoes until EOF.
+async fn echo_server() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.into_split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+            });
+        }
+    });
+    port
+}
+
+/// A server that reads one HTTP request head, answers and closes first.
+async fn http_server() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 256];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&b[..n]),
+                    }
+                }
+                let body = "<h1>hello from the vm</h1>";
+                let _ = s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn tcp_req(vm: &str, port: u16) -> Frame {
+    Frame::new(json!({"t": "tcp", "vm": vm, "port": port, "start": false}))
+}
+
+/// Open the first stream of a `tcp` connection and read the broker's answer.
+async fn tcp_first(h: &Harness, t: &Token, vm: &str, port: u16) -> Result<(iroh::endpoint::Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream), Failure> {
+    let mut s = h.session(t).await?;
+    write_frame(&mut s.send, &tcp_req(vm, port)).await.unwrap();
+    let f = read_frame(&mut s.recv).await.unwrap().expect("a reply");
+    match f.t() {
+        "connected" => {
+            let (c, send, recv, _) = s.into_iroh().expect("direct session");
+            Ok((c, send, recv))
+        }
+        "error" => Err(client::error_failure(&f)),
+        other => panic!("unexpected {other}"),
+    }
+}
+
+/// A further stream of a `tcp` connection: no hello.
+async fn tcp_more(c: &iroh::endpoint::Connection, vm: &str, port: u16) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), Failure> {
+    let (mut send, mut recv) = c.open_bi().await.unwrap();
+    write_frame(&mut send, &tcp_req(vm, port)).await.unwrap();
+    let f = read_frame(&mut recv).await.unwrap().expect("a reply");
+    match f.t() {
+        "connected" => Ok((send, recv)),
+        "error" => Err(client::error_failure(&f)),
+        other => panic!("unexpected {other}"),
+    }
+}
+
+async fn echo_once(send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream, msg: &[u8]) {
+    send.write_all(msg).await.unwrap();
+    let mut got = vec![0u8; msg.len()];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut got)).await.expect("echo in time").unwrap();
+    assert_eq!(got, msg);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ports_is_forwarded_one_shot_scoped_and_advertised() {
+    let h = Harness::new("ports").await;
+    h.fake.set_running("a");
+    h.fake.set_running("b");
+    *h.fake.ports.lock().unwrap() = vec![json!({"port": 8080, "addr": "0.0.0.0", "inode": 7, "pid": 42, "cmd": "python3 -m http.server 8080", "job": "j_0123456789abcdef"})];
+    let t = h.mint(&[OP_EXEC], &["a"]);
+
+    let s = h.session(&t).await.unwrap();
+    let features: Vec<&str> = s.welcome.header["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(features, ["jobs", "files", "tcp"]);
+    let (vm, ports) = client::list_ports(s, None).await.unwrap();
+    assert_eq!((vm.as_str(), ports.len()), ("a", 1));
+    assert_eq!(ports[0]["pid"], 42);
+
+    // A client's `watch` never reaches the worker; the owner and VM routing do.
+    let reply = client::request_reply(h.session(&t).await.unwrap(), &Frame::new(json!({"t": "ports", "vm": "a", "start": false, "watch": true})), Duration::from_secs(5)).await.unwrap();
+    assert_eq!(reply.t(), "ports");
+    let seen = h.fake.requests.lock().unwrap().iter().filter(|r| r["t"] == "ports").cloned().collect::<Vec<_>>();
+    assert_eq!(seen.len(), 2);
+    for r in &seen {
+        assert!(r.get("watch").is_none() && r.get("vm").is_none(), "{r}");
+        assert_eq!(r["owner"], t.grant.as_str());
+    }
+
+    // No `exec` op, or another VM: forbidden.
+    let no_exec = h.mint(&[OP_VM], &["a"]);
+    let err = client::list_ports(h.session(&no_exec).await.unwrap(), Some("a")).await.unwrap_err();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "forbidden"), "{err:?}");
+    let err = client::list_ports(h.session(&t).await.unwrap(), Some("b")).await.unwrap_err();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "forbidden"), "{err:?}");
+
+    // A worker from before `ports`.
+    h.fake.old_worker.store(true, SeqCst);
+    let err = client::list_ports(h.session(&t).await.unwrap(), None).await.unwrap_err();
+    assert!(err.message().contains("too old"), "{err}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_is_scoped_and_needs_a_port() {
+    let h = Harness::new("tcpscope").await;
+    h.fake.set_running("a");
+    h.fake.set_running("b");
+    let port = echo_server().await;
+    let no_exec = h.mint(&[OP_VM], &["a"]);
+    let err = tcp_first(&h, &no_exec, "a", port).await.err().unwrap();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "forbidden"), "{err:?}");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let err = tcp_first(&h, &t, "b", port).await.err().unwrap();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "forbidden"), "{err:?}");
+    for bad in [json!({"t":"tcp","vm":"a"}), json!({"t":"tcp","vm":"a","port":"80"}), json!({"t":"tcp","vm":"a","port":0}), json!({"t":"tcp","vm":"a","port":70000})] {
+        let err = client::request_reply(h.session(&t).await.unwrap(), &Frame::new(bad.clone()), Duration::from_secs(5)).await.unwrap_err();
+        assert!(matches!(err, Failure::Broker { ref code, .. } if code == "bad_request"), "{bad}: {err:?}");
+    }
+    assert!(h.fake.requests.lock().unwrap().iter().all(|r| r["t"] != "tcp"), "nothing reached the worker");
+    // Nothing listening: the worker's error passes through.
+    let err = tcp_first(&h, &t, "a", closed_port()).await.err().unwrap();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "not_listening"), "{err:?}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tcp_connection_carries_many_streams_and_refuses_anything_else() {
+    let h = Harness::new("tcpmulti").await;
+    h.fake.set_running("a");
+    let port = echo_server().await;
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let (conn, mut s0, mut r0) = tcp_first(&h, &t, "a", port).await.unwrap();
+    echo_once(&mut s0, &mut r0, b"first").await;
+
+    // Three sequential streams.
+    for i in 0..3 {
+        let (mut s, mut r) = tcp_more(&conn, "a", port).await.unwrap();
+        let msg = format!("sequential {i}");
+        echo_once(&mut s, &mut r, msg.as_bytes()).await;
+        s.finish().unwrap();
+        let rest = tokio::time::timeout(Duration::from_secs(5), r.read_to_end(1 << 20)).await.unwrap().unwrap();
+        assert!(rest.is_empty());
+    }
+    // Two at once, interleaved, with stream 0 still open.
+    let (mut s1, mut r1) = tcp_more(&conn, "a", port).await.unwrap();
+    let (mut s2, mut r2) = tcp_more(&conn, "a", port).await.unwrap();
+    echo_once(&mut s2, &mut r2, b"two").await;
+    echo_once(&mut s1, &mut r1, b"one").await;
+    echo_once(&mut s0, &mut r0, b"zero").await;
+
+    // Anything but `tcp` is refused on that stream only.
+    for frame in [Frame::of_type("ping"), Frame::new(json!({"t":"exec","vm":"a","argv":["echo"]}))] {
+        let (mut s, mut r) = conn.open_bi().await.unwrap();
+        write_frame(&mut s, &frame).await.unwrap();
+        let f = read_frame(&mut r).await.unwrap().expect("an error");
+        assert_eq!((f.t(), f.str_field("code")), ("error", Some("bad_request")), "{}", frame.t());
+    }
+    // A later stream is still checked against the grant.
+    let err = tcp_more(&conn, "b", port).await.err().unwrap();
+    assert!(matches!(err, Failure::Broker { ref code, .. } if code == "forbidden"), "{err:?}");
+    echo_once(&mut s1, &mut r1, b"still here").await;
+    let (mut s, mut r) = tcp_more(&conn, "a", port).await.unwrap();
+    echo_once(&mut s, &mut r, b"after the refusals").await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_grant_closes_a_tcp_connection_mid_stream() {
+    let h = Harness::new("tcprevoke").await;
+    h.fake.set_running("a");
+    let port = echo_server().await;
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let (conn, mut s0, mut r0) = tcp_first(&h, &t, "a", port).await.unwrap();
+    let (mut s1, mut r1) = tcp_more(&conn, "a", port).await.unwrap();
+    echo_once(&mut s0, &mut r0, b"a").await;
+    echo_once(&mut s1, &mut r1, b"b").await;
+    let started = Instant::now();
+    h.store.revoke(&t.grant, false).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.expect("the connection was closed");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(r0.read_to_end(1 << 20).await.is_err(), "the stream was cut");
+    h.shutdown().await;
+}
+
+#[test]
+fn forward_specs_parse() {
+    assert_eq!(forward::parse_spec("8080"), Ok(Spec { local: 8080, port: 8080 }));
+    assert_eq!(forward::parse_spec("3000:8080"), Ok(Spec { local: 3000, port: 8080 }));
+    assert_eq!(forward::parse_spec("0:80"), Ok(Spec { local: 0, port: 80 }));
+    for bad in ["", "0", "x", "1:", ":80", "65536", "1:2:3", "80:0", "-1"] {
+        assert!(forward::parse_spec(bad).is_err(), "{bad}");
+    }
+    assert!(forward::parse_bind("127.0.0.1").is_ok() && forward::parse_bind("::1").is_ok() && forward::parse_bind("[::1]").is_ok());
+    assert!(forward::parse_bind("localhost").is_err());
+}
+
+async fn forwarder(h: &Harness, t: &Token, policy: Policy) -> Arc<Forwarder> {
+    let checked = forward::check(&h.dialer(t), None).await.unwrap();
+    Forwarder::new(h.dialer(t).direct(), checked.vm, policy, false)
+}
+
+/// Listen on an ephemeral local port, forwarding to the VM's `port`.
+async fn listen(fw: &Arc<Forwarder>, port: u16) -> std::net::SocketAddr {
+    let l = forward::bind_spec("127.0.0.1".parse().unwrap(), Spec { local: 0, port }).await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(forward::accept_loop(fw.clone(), l, port));
+    addr
+}
+
+async fn get(addr: std::net::SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_string(&mut out)).await.expect("response in time").unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_carries_http_echo_and_reports_a_closed_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = Harness::new("fwd").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let (http, echo) = (http_server().await, echo_server().await);
+    let fw = forwarder(&h, &t, fast()).await;
+    assert_eq!(fw.vm(), "a");
+    // LOCAL != PORT: the local ephemeral port stands in for `3000:PORT`.
+    let web = listen(&fw, http).await;
+    assert_ne!(web.port(), http);
+    let body = get(web).await;
+    assert!(body.starts_with("HTTP/1.0 200 OK") && body.ends_with("<h1>hello from the vm</h1>"), "{body}");
+    // Raw bytes both ways with half-close, several sockets at once.
+    let e = listen(&fw, echo).await;
+    let mut tasks = Vec::new();
+    for i in 0..4u8 {
+        tasks.push(tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(e).await.unwrap();
+            let data = vec![i; 200_000];
+            let (mut r, mut w) = s.split();
+            let write = async {
+                w.write_all(&data).await.unwrap();
+                w.shutdown().await.unwrap();
+            };
+            let mut got = Vec::new();
+            let read = r.read_to_end(&mut got);
+            let (_, n) = tokio::join!(write, read);
+            n.unwrap();
+            assert_eq!(got, data);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    // A closed port: the local socket is closed with no data.
+    let dead = listen(&fw, closed_port()).await;
+    let mut s = tokio::net::TcpStream::connect(dead).await.unwrap();
+    let mut got = Vec::new();
+    // Closed without a byte (a reset is as good as an end-of-file here).
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await.expect("closed in time");
+    assert!(got.is_empty());
+    fw.close().await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_refuses_an_old_broker_an_old_worker_and_a_grant_without_exec() {
+    let h = Harness::with_features("fwdold", &["jobs", "files"]).await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let (code, msg) = forward::check(&h.dialer(&t), None).await.unwrap_err();
+    assert_eq!(code, 125);
+    assert_eq!(msg, "the host's azula is too old for compute forward (its broker lacks the tcp feature); update azula on the host");
+    h.shutdown().await;
+
+    let h = Harness::new("fwdchecks").await;
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let (code, msg) = forward::check(&h.dialer(&t), None).await.unwrap_err();
+    assert_eq!(code, 125);
+    assert!(msg.contains("vm_not_running"), "{msg}");
+    h.fake.set_running("a");
+    h.fake.old_worker.store(true, SeqCst);
+    let (code, msg) = forward::check(&h.dialer(&t), Some("a")).await.unwrap_err();
+    assert_eq!(code, 125);
+    assert!(msg.starts_with("the worker in VM a is too old for compute forward; restart the VM"), "{msg}");
+    let no_exec = h.mint(&[OP_VM], &["a"]);
+    let (code, msg) = forward::check(&h.dialer(&no_exec), None).await.unwrap_err();
+    assert_eq!(code, 125);
+    assert!(msg.starts_with("forbidden"), "{msg}");
+    h.fake.old_worker.store(false, SeqCst);
+    assert_eq!(forward::check(&h.dialer(&t), None).await.unwrap().vm, "a");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_redials_on_the_next_socket_after_the_connection_is_killed() {
+    let h = Harness::new("fwdkill").await;
+    h.fake.set_running("a");
+    let t = h.mint(&[OP_EXEC], &["a"]);
+    let http = http_server().await;
+    let fw = forwarder(&h, &t, fast()).await;
+    let web = listen(&fw, http).await;
+    assert!(get(web).await.contains("hello from the vm"));
+    let before = h.fake.conns.load(SeqCst);
+    // Kill the connection with a socket open across it.
+    let mut held = tokio::net::TcpStream::connect(web).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fw.kill_connection().await;
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncReadExt::read_to_end(&mut held, &mut rest)).await.expect("the open socket ended");
+    // The next socket gets a fresh connection.
+    assert!(get(web).await.contains("hello from the vm"));
+    assert!(get(web).await.contains("hello from the vm"));
+    assert!(h.fake.conns.load(SeqCst) > before);
+    fw.close().await;
+    h.shutdown().await;
+}
+
+#[test]
+fn the_ports_table_and_json_shapes() {
+    let ports = vec![
+        json!({"port": 8080, "addr": "0.0.0.0", "inode": 1, "pid": 1234, "cmd": "python3 -m http.server 8080", "job": "j_0123456789abcdef"}),
+        json!({"port": 5432, "addr": "127.0.0.1", "inode": 2, "pid": null, "cmd": null, "job": null}),
+    ];
+    let table = client::format_ports(&ports);
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines[0].split_whitespace().collect::<Vec<_>>(), ["PORT", "ADDRESS", "PID", "JOB", "COMMAND"]);
+    assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>(), ["8080", "0.0.0.0", "1234", "j_0123456789abcdef", "python3", "-m", "http.server", "8080"]);
+    assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>(), ["5432", "127.0.0.1", "-", "-", "-"]);
+    // Columns line up.
+    assert_eq!(lines[0].find("ADDRESS"), lines[1].find("0.0.0.0"));
+    assert_eq!(lines[0].find("COMMAND"), lines[1].find("python3"));
+    // `--json` prints the array as the worker sent it.
+    assert_eq!(serde_json::to_value(&ports).unwrap()[1]["pid"], Value::Null);
 }

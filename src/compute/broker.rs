@@ -40,7 +40,10 @@ const DEFAULT_TIMEOUT_S: u64 = 900;
 /// How often the watcher looks at the grant store and expiry times.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Request types that are forwarded to the guest worker.
-const FORWARDED: &[&str] = &["exec", "attach", "jobs", "cancel_job", "put", "get"];
+const FORWARDED: &[&str] = &["exec", "attach", "jobs", "cancel_job", "put", "get", "tcp", "ports"];
+
+/// What `welcome.features` advertises.
+pub(super) const FEATURES: &[&str] = &["jobs", "files", "tcp"];
 
 /// QUIC close codes the watcher uses (the reason text is `revoked`/`expired`).
 pub(super) const CLOSE_REVOKED: u32 = 2;
@@ -56,6 +59,8 @@ struct Inner<B> {
     grants: GrantStore,
     host: String,
     watch_interval: Duration,
+    /// `welcome.features` (tests can advertise an older broker).
+    features: &'static [&'static str],
     live: Mutex<HashMap<String, Vec<(u64, Connection)>>>,
     next_key: AtomicU64,
     cancel_handled: Mutex<HashSet<String>>,
@@ -116,6 +121,12 @@ impl<B: VmBackend> Broker<B> {
         Self::with_watch_interval(backend, grants, host, WATCH_INTERVAL)
     }
 
+    /// Advertise other `welcome.features` (tests pose as an older broker).
+    #[cfg(test)]
+    pub(super) fn advertise(&mut self, features: &'static [&'static str]) {
+        Arc::get_mut(&mut self.inner).expect("broker not shared yet").features = features;
+    }
+
     pub fn with_watch_interval(backend: Arc<B>, grants: GrantStore, host: String, watch_interval: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -123,6 +134,7 @@ impl<B: VmBackend> Broker<B> {
                 grants,
                 host,
                 watch_interval,
+                features: FEATURES,
                 live: Mutex::new(HashMap::new()),
                 next_key: AtomicU64::new(1),
                 cancel_handled: Mutex::new(HashSet::new()),
@@ -263,7 +275,7 @@ impl<B: VmBackend> Broker<B> {
         let welcome = Frame::new(json!({
             "t": "welcome", "v": PROTO_VERSION, "host": self.inner.host, "broker": agent(),
             "grant": grant.id, "expires": grant.expires, "ops": grant.ops, "vms": grant.vms,
-            "features": ["jobs", "files"],
+            "features": self.inner.features,
         }));
         if write_frame(&mut send, &welcome).await.is_err() {
             return "welcome_failed".into();
@@ -289,6 +301,7 @@ impl<B: VmBackend> Broker<B> {
             }
             "vm" => self.vm_request(send, &grant, &req).await,
             "guest_ping" => self.guest_ping(send, &grant, &req).await,
+            "tcp" => self.tcp_connection(conn, send, recv, &grant, req, peer, log).await,
             t if FORWARDED.contains(&t) => self.forward(conn, send, recv, &grant, req).await,
             other => reply_err(send, "bad_request", format!("unknown request `{other}`")).await,
         }
@@ -371,6 +384,57 @@ impl<B: VmBackend> Broker<B> {
         }
     }
 
+    // --- multi-stream tcp -----------------------------------------------------
+
+    /// A connection whose first request is `tcp`: serve it, then keep accepting
+    /// bi-streams, each carrying exactly one `tcp` request and no hello. The
+    /// streams run independently; the connection ends when the client closes it
+    /// or the watcher revokes it.
+    #[allow(clippy::too_many_arguments)]
+    async fn tcp_connection(&self, conn: &Connection, send: SendStream, recv: RecvStream, grant: &Grant, req: Frame, peer: &str, log: &ReqLog) -> String {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut n = 0u64;
+        let stream_log = |n: u64, vm: &str| ReqLog { grant: log.grant.clone(), req: format!("tcp#{n}"), vm: vm.to_owned(), job: "-".into() };
+        {
+            let (me, c, g, peer) = (self.clone(), conn.clone(), grant.clone(), peer.to_owned());
+            let l = stream_log(n, &log.vm);
+            tasks.spawn(async move {
+                let outcome = me.forward(&c, send, recv, &g, req).await;
+                info!(target: "azula::compute", "grant={} peer={peer} req={} vm={} job=- outcome={outcome}", l.grant, l.req, l.vm);
+            });
+        }
+        loop {
+            while tasks.try_join_next().is_some() {}
+            let (send, recv) = tokio::select! {
+                r = conn.accept_bi() => match r {
+                    Ok(s) => s,
+                    Err(_) => break,
+                },
+                _ = conn.closed() => break,
+            };
+            n += 1;
+            let (me, c, g, peer, l) = (self.clone(), conn.clone(), grant.clone(), peer.to_owned(), stream_log(n, "-"));
+            tasks.spawn(async move { me.tcp_stream(&c, send, recv, &g, &peer, l).await });
+        }
+        // Dropping the set aborts streams still running.
+        "tcp_closed".into()
+    }
+
+    /// A later stream of a `tcp` connection: one `tcp` frame, no hello.
+    async fn tcp_stream(&self, conn: &Connection, send: SendStream, mut recv: RecvStream, grant: &Grant, peer: &str, mut log: ReqLog) {
+        let outcome = match read_timed(&mut recv).await {
+            Ok(Some(f)) if f.t() == "tcp" => {
+                if let Some(vm) = f.str_field("vm") {
+                    log.vm = vm.to_owned();
+                }
+                self.forward(conn, send, recv, grant, f).await
+            }
+            Ok(Some(_)) | Ok(None) => reply_err(send, "bad_request", "this connection only carries `tcp` requests").await,
+            Err(e) => reply_err(send, "bad_request", &e).await,
+        };
+        info!(target: "azula::compute", "grant={} peer={peer} req={} vm={} job=- outcome={outcome}", log.grant, log.req, log.vm);
+    }
+
     // --- job and file requests -----------------------------------------------
 
     async fn forward(&self, conn: &Connection, mut send: SendStream, mut recv: RecvStream, grant: &Grant, req: Frame) -> String {
@@ -387,6 +451,7 @@ impl<B: VmBackend> Broker<B> {
         let missing = match kind.as_str() {
             "exec" => !req.header.get("argv").is_some_and(|a| a.as_array().is_some_and(|a| !a.is_empty())),
             "attach" | "cancel_job" => req.str_field("job").is_none(),
+            "tcp" => !req.header.get("port").and_then(Value::as_u64).is_some_and(|p| (1..=65535).contains(&p)),
             "put" | "get" => req.str_field("path").is_none(),
             _ => false,
         };
@@ -415,7 +480,8 @@ impl<B: VmBackend> Broker<B> {
             fwd.header.insert("timeout_s".into(), json!(asked.min(remaining)));
         }
         let start = fwd.header.get("start").and_then(Value::as_bool).unwrap_or(false);
-        for k in ["vm", "start", "all"] {
+        // `watch` is for the phone's direct connection; remote `ports` is one-shot.
+        for k in ["vm", "start", "all", "watch"] {
             fwd.header.remove(k);
         }
         fwd.header.insert("owner".into(), json!(owner));

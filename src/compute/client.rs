@@ -343,7 +343,7 @@ impl Policy {
         Policy { window, ..Policy::default() }
     }
 
-    fn backoff(&self, attempt: u32) -> Duration {
+    pub(super) fn backoff(&self, attempt: u32) -> Duration {
         self.initial.saturating_mul(1u32 << attempt.saturating_sub(1).min(10)).min(self.max)
     }
 }
@@ -419,6 +419,13 @@ impl Dialer {
     /// registers with `relay`, and say so if it can't.
     pub fn with_unwaited_relay(mut self, relay: iroh::RelayUrl) -> Self {
         self.unwaited = Some((relay, Arc::new(AtomicBool::new(true))));
+        self
+    }
+
+    /// Never go through a session helper (for requests that splice a stream
+    /// of their own, like `forward`).
+    pub fn direct(mut self) -> Self {
+        self.helper = None;
         self
     }
 
@@ -609,6 +616,50 @@ pub async fn list_jobs(session: Session, vm: Option<&str>, all: bool) -> Result<
     let req = Frame::new(json!({"t": "jobs", "vm": vm, "start": false, "all": all}));
     let reply = request_reply(session, &req, GUEST_TIMEOUT).await?;
     Ok((vm, reply.header.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default()))
+}
+
+// --- ports --------------------------------------------------------------------------
+
+/// `ports`: the listening sockets of the VM's job user (a one-shot request).
+/// Returns the VM and the worker's `ports` array.
+pub async fn list_ports(session: Session, vm: Option<&str>) -> Result<(String, Vec<Value>), Failure> {
+    let vm = session.resolve_vm(vm);
+    let has_tcp = session.welcome.header.get("features").and_then(Value::as_array).is_some_and(|a| a.iter().any(|f| f.as_str() == Some("tcp")));
+    if !has_tcp {
+        session.conn.close(0u32.into(), b"done");
+        return Err(Failure::Broker { code: "bad_request".into(), msg: "the host's azula is too old for compute ports (its broker lacks the tcp feature); update azula on the host".into() });
+    }
+    let req = Frame::new(json!({"t": "ports", "vm": vm, "start": false}));
+    match request_reply(session, &req, GUEST_TIMEOUT).await {
+        Ok(reply) => Ok((vm.clone(), reply.header.get("ports").and_then(Value::as_array).cloned().unwrap_or_default())),
+        Err(Failure::Broker { code, msg }) if code == "bad_request" && msg.contains("unknown request") => Err(Failure::Broker {
+            code,
+            msg: format!("the worker in VM {vm} is too old for compute ports; restart the VM after updating azula on the host (on an Android host, update the azula app)"),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// The `ports` table: `PORT ADDRESS PID JOB COMMAND`, `-` for what is unknown.
+pub fn format_ports(ports: &[Value]) -> String {
+    let cell = |p: &Value, k: &str| match &p[k] {
+        Value::Null => "-".to_owned(),
+        Value::String(s) if s.is_empty() => "-".to_owned(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    let rows: Vec<[String; 5]> = ports.iter().map(|p| [cell(p, "port"), cell(p, "addr"), cell(p, "pid"), cell(p, "job"), cell(p, "cmd")]).collect();
+    let head = ["PORT", "ADDRESS", "PID", "JOB", "COMMAND"];
+    let mut w = head.map(str::len);
+    for r in &rows {
+        for (i, c) in r.iter().take(4).enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let line = |r: &[String]| format!("{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}", r[0], r[1], r[2], r[3], r[4], w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3]);
+    let mut out = vec![line(&head.map(str::to_owned))];
+    out.extend(rows.iter().map(|r| line(r)));
+    out.join("\n")
 }
 
 /// How a `job_list` entry reads in `jobs`: the state word (`running`,
