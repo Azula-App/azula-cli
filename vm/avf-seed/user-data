@@ -150,7 +150,14 @@ runcmd:
   - [systemctl, mask, systemd-networkd-wait-online.service]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, azula-cpus.service]
-  - [systemctl, enable, --now, azula-vsock-proxy.service, azula-guest.service, azula-timesync.timer]
+  - [systemctl, enable, --now, azula-timesync.timer]
+  # Enabled by an earlier seed, these two started at boot from the binaries the installs
+  # above have just replaced, and `enable --now` leaves a running unit alone: restart
+  # them so a new seed's worker and proxy are the ones that run. This runs only on the
+  # first boot of a new seed (an app update), within seconds of boot; a job started in
+  # that window would end with the old worker.
+  - [systemctl, enable, azula-vsock-proxy.service, azula-guest.service]
+  - [systemctl, restart, azula-vsock-proxy.service, azula-guest.service]
   # fsck.repair=yes from the next boot on (99-azula.cfg above)
   - [sh, -c, "update-grub >/dev/null 2>&1 || echo 'AZULA-SEED update-grub failed' > /dev/console"]
   - [systemctl, start, azula-timesync.service]
