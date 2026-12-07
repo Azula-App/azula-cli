@@ -101,7 +101,9 @@ rc=$?
 pass "detached job replayed in full, exit 5 via attach"
 
 step "client killed mid-job: the job finishes anyway (S9, H8)"
-c exec -q --label e2e-survivor -- sh -c 'sleep 6; echo survived' >"$work/kill.out" 2>&1 &
+# Not through `c`: $! of a backgrounded function is a subshell, and SIGKILL would
+# miss the azula client inside it.
+"$AZULA" compute exec -q --label e2e-survivor -- sh -c 'sleep 6; echo survived' >"$work/kill.out" 2>&1 &
 cpid=$!
 sleep 3
 kill -KILL "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
@@ -110,6 +112,43 @@ c attach "$ref" >"$work/surv"
 rc=$?
 [ "$rc" = 0 ] && grep -qx survived "$work/surv" || fail "survivor: rc=$rc out=$(cat "$work/surv")"
 pass "$ref finished after its client was SIGKILLed"
+
+step "a server in the VM: ports lists it, forward reaches it"
+port=18765
+echo "ports-e2e-$$" >"$work/index.html"
+c push "$work/index.html" e2e/www/index.html || fail "push index.html"
+ref=$(c exec --detach --label e2e-http -- python3 -m http.server "$port" --bind 127.0.0.1 --directory e2e/www) || fail "start http.server"
+echo "job $ref"
+fwd=
+cleanup_ports() {
+  [ -n "$fwd" ] && kill "$fwd" 2>/dev/null && wait "$fwd" 2>/dev/null
+  c cancel "$ref" >/dev/null 2>&1
+}
+seen=
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  c ports >"$work/ports" 2>&1
+  if grep -Eq "^ *$port +.*${ref#*/}" "$work/ports"; then seen=1; break; fi
+  sleep 1
+done
+cat "$work/ports"
+[ -n "$seen" ] || { cleanup_ports; fail "ports doesn't list $port with job ${ref#*/}"; }
+c ports --json | python3 -c 'import json,sys; sys.exit(0 if any(p["port"]==int(sys.argv[1]) for p in json.load(sys.stdin)) else 1)' "$port" || { cleanup_ports; fail "ports --json"; }
+# 0:PORT picks a free local port; the forward prints the one it got. Not through
+# `c`: backgrounding a function forks a subshell, and $! would be its pid, not azula's.
+"$AZULA" compute forward -v "0:$port" >"$work/fwd.out" 2>"$work/fwd.err" &
+fwd=$!
+lport=
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  lport=$(sed -n 's/^forwarding 127\.0\.0\.1:\([0-9]*\) -> .*/\1/p' "$work/fwd.out" | head -n1)
+  [ -n "$lport" ] && break
+  kill -0 "$fwd" 2>/dev/null || { cat "$work/fwd.err"; cleanup_ports; fail "forward exited early"; }
+  sleep 1
+done
+[ -n "$lport" ] || { cat "$work/fwd.err"; cleanup_ports; fail "forward never printed its forwarding line"; }
+page=$(curl -fsS --max-time 20 "http://127.0.0.1:$lport/") || { cat "$work/fwd.err"; cleanup_ports; fail "curl through the forward"; }
+[ "$page" = "ports-e2e-$$" ] || { cleanup_ports; fail "page was '$page'"; }
+cleanup_ports
+pass "$ref's server on :$port listed by ports and fetched through forward (local :$lport)"
 
 step "timeout"
 start=$(date +%s)

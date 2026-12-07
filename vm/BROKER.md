@@ -11,7 +11,7 @@ One iroh connection per request; the client opens one bi-stream and speaks
 sandbox, a sleeping Mac) is noticed within ~10 s.
 
 1. → `{"t":"hello","v":1,"grant":"<grant id>","secret":"<base64url>","client":"azula/<version>"}`
-2. ← `{"t":"welcome","v":1,"host":"<hostname>","broker":"azula/<version>","grant":"<id>","expires":<unix>,"ops":["exec","vm"],"vms":["build","ci-*"],"features":["jobs","files"]}`
+2. ← `{"t":"welcome","v":1,"host":"<hostname>","broker":"azula/<version>","grant":"<id>","expires":<unix>,"ops":["exec","vm"],"vms":["build","ci-*"],"features":["jobs","files","tcp"]}`
    or ← `{"t":"error","code":"unauthorized|unsupported_version|bad_request","msg":"…"}` and close.
    Unknown, expired and revoked grants all get the same `unauthorized` reply.
 3. → exactly one request:
@@ -26,7 +26,7 @@ sandbox, a sleeping Mac) is noticed within ~10 s.
      the grant has op `vm` (then the jobs end as `interrupted`).
    - `{"t":"guest_ping","vm":"<name>"}` → ← the guest's `pong` frame verbatim (for `doctor --vm`).
    - Job and file requests, §2.3–2.8 frames plus `"vm":"<name>"` and `"start":true|false`:
-     `exec`, `attach`, `jobs`, `cancel_job`, `put`, `get`. All need op `exec` and the VM in
+     `exec`, `attach`, `jobs`, `cancel_job`, `put`, `get`, `tcp`, `ports`. All need op `exec` and the VM in
      scope. If the VM isn't running: with `"start":true` and op `vm` in the grant, start it as
      above; otherwise ← `error` `vm_not_running`. The broker then:
      - **sets `owner`** to the authenticated grant id, overwriting anything the client sent.
@@ -34,9 +34,20 @@ sandbox, a sleeping Mac) is noticed within ~10 s.
        `"owner":"*"` (the CLI exposes this as `jobs --all` and `cancel --all`);
      - **clamps `exec.timeout_s`** so the job ends no later than the grant expires; if the grant
        has under 60 s left, it replies `error` `grant_expiring`;
+     - requires an integer `port` (1–65535) in a `tcp` request, else `error` `bad_request`, and
+       drops `watch` from a `ports` request (remote `ports` is one-shot; `watch` is for the
+       phone's direct connection to the worker, README §2);
      - waits for the worker (ping, ≤ 30 s), connects to the VM's `vsock.sock` once, forwards the
-       frame without `vm`/`start`/`all`, and splices bytes both ways until either side closes.
-       It never parses job output or file data.
+       frame without `vm`/`start`/`all`/`watch`, and splices bytes both ways until either side
+       closes. It never parses job output, file data or forwarded TCP bytes (after the worker's
+       `connected` frame a `tcp` stream is raw bytes, README §1).
+      - **`tcp` connections carry many streams.** If a connection's first request is `tcp`, the
+     broker keeps accepting bi-streams on it after setting that one up. Each later stream has
+     no `hello`: its first and only frame is `{"t":"tcp","vm":"<name>","port":N}`, and it goes through the same checks and forwarding as the first. A
+     later stream whose first frame is anything else gets `error` `bad_request` on that stream
+     only; the connection stays up. Streams run concurrently and independently. The connection
+     ends when the client closes it or QUIC idles out; revocation and expiry close it like any
+     other (the connection is in the live index once). One log line per stream (`req=tcp#N`).
    A client's disconnect closes its guest connection; whether that cancels a job is the
    worker's rule (§2.3), not the broker's.
 
@@ -44,7 +55,7 @@ sandbox, a sleeping Mac) is noticed within ~10 s.
 
 Error codes: `unauthorized`, `forbidden` (grant doesn't allow the op or VM), `bad_request`,
 `unknown_vm`, `vm_not_running`, `vm_start_failed`, `vm_busy`, `grant_expiring`,
-`worker_unreachable`, `host_busy` (memory budget, see §8), `internal`.
+`worker_unreachable`, and from the worker for `tcp`: `not_listening`, `busy`, `host_busy` (memory budget, see §8), `internal`.
 
 **Live revocation and expiry.** The broker keeps every live connection indexed by grant. It
 re-reads `grants.json` whenever its mtime changes (checked every 2 s) and at each grant's
@@ -140,6 +151,36 @@ Client verbs (any OS). Token from `--token`, else `AZULA_COMPUTE_TOKEN`. VM: `--
 - `azula compute jobs [--all] [--json]` — this grant's jobs on the VM (`--all`: every owner,
   admin grants only), newest first: ref, state/reason, exit code, age, label, argv.
 - `azula compute cancel <ref>`.
+- `azula compute ports [--vm NAME] [--json]` — the servers listening inside the VM (what
+  `forward` can reach), one-shot `ports` (`start:false`). Table `PORT ADDRESS PID JOB COMMAND`,
+  `-` where the worker doesn't know; `--json` prints the worker's `ports` array
+  (`port`, `addr`, `inode`, `pid`, `cmd`, `job`). An empty VM prints `no listening ports in <vm>`
+  (`[]` with `--json`). A broker without `tcp` in `features`, or a worker that answers
+  `bad_request` for `ports`, exits 125 saying which is too old.
+- `azula compute forward [--vm NAME] [--bind ADDR] [--reconnect 5m] [-v] [LOCAL:]PORT…` —
+  listen on local ports and connect each accepted socket to the same-numbered (or `PORT`)
+  listener in the VM. `LOCAL` defaults to `PORT`; `0:PORT` takes a free local port. Runs until
+  SIGINT/SIGTERM (exit 0).
+  - Binds every port first on `--bind` (default `127.0.0.1`; one address for all): a busy
+    port or bad address exits 1 before any dialing. A non-loopback `--bind` prints
+    `azula: warning: listening on ADDR:PORT, reachable from the network` per port.
+  - Startup check on one connection: `welcome` without `tcp` in `features` → 125 (host azula
+    too old); no `exec` in `ops` → 125 `forbidden`; then `guest_ping` for the VM: not running →
+    125 `vm_not_running`, a pong without `tcp` in `features` → 125 (the worker is too old:
+    restart the VM after updating azula on the host).
+  - Then one stdout line per port, flushed: `forwarding 127.0.0.1:8080 -> build:8080`.
+  - The first accepted socket dials its own connection (hello, welcome, then its `tcp`
+    request on that stream; never through the session helper, §7.1, which splices one stream
+    per request). Every later socket opens a bi-stream on the live connection (§5, multi-stream
+    `tcp`) and sends `{"t":"tcp","vm","port","start":false}`. `connected` → raw bytes both ways
+    with half-close; `error` → the local socket is closed and
+    `azula: build:8080: not_listening: …` goes to stderr (always; per-connection open/close
+    lines only with `-v`).
+  - If the connection drops, open sockets end and the listeners stay up. The next accepted
+    socket redials with exec's backoff (1 s doubling to 15 s) for up to `--reconnect` (`0`:
+    one attempt); giving up closes that socket with an error line and the forward keeps
+    listening. A broker refusal (`unauthorized`, `forbidden`, …) is not retried.
+  - Only listeners of the job user on a wildcard or loopback address are reachable (README §2).
 - `azula compute push [--vm NAME] [-r] [--mode 0644] [--no-clobber] [--json] LOCAL REMOTE` and
   `azula compute pull [--vm NAME] [-r] [--json] REMOTE LOCAL` — copy between this machine and
   the VM's filesystem. Nothing on the Mac host itself is reachable.
@@ -194,6 +235,10 @@ Client exit codes:
   `size_mismatch`, `digest_mismatch`, `io_error`); `125` broker errors; `255` transport
   failure after the reconnect window.
 - logs/jobs/cancel/doctor/vm: `0`, `1` (`not_found`, a doctor stage failed), `125`, `255`.
+- ports: `0`, `125` (broker or worker too old, `forbidden`, `vm_not_running`, …), `255`.
+- forward: `0` after SIGINT/SIGTERM; `1` a local port can't be bound; `2` bad usage; `125` the
+  startup check failed (above) or the broker refused; `255` the host is unreachable at startup.
+  Once running, per-socket failures are logged and never end the process.
 - session: `start` exits 0 once the helper is ready or one already runs, else as a request
   would (`125` refused, `255` unreachable, `1` a local setup failure); `status` exits 1 when no
   helper runs for the grant; `stop` exits 0.

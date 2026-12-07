@@ -133,6 +133,23 @@ enum ComputeAction {
     /// Client: copy a file (or a directory with `-r`) out of the VM.
     #[command(after_help = "Examples:\n  azula compute pull /home/azula/out/app.tgz ./app.tgz\n  azula compute pull -r /home/azula/out ./out")]
     Pull(PullArgs),
+    /// Client: forward local TCP ports to servers listening inside the VM, so
+    /// you can `curl localhost:8080` a dev server a job started there. Each
+    /// `[LOCAL:]PORT` listens on --bind (default 127.0.0.1) and connects every
+    /// accepted socket to the VM's PORT (LOCAL defaults to PORT; `0:PORT`
+    /// picks a free local port and prints it). Runs until interrupted; the
+    /// listeners stay up if the connection to the host drops, and the next
+    /// connection redials. Only servers started by the job user and listening
+    /// on a wildcard or loopback address can be reached. Exit codes: 0 after an
+    /// interrupt, 1 if a local port can't be bound, 2 usage, 125 broker error
+    /// (the host or its worker is too old, no `exec` op, vm_not_running, …),
+    /// 255 connection failure.
+    #[command(after_help = "Examples:\n  azula compute forward 8080\n  azula compute forward 3000:8080 5432\n  azula compute forward --vm build 0:8000")]
+    Forward(ForwardArgs),
+    /// Client: list the servers listening inside the VM (what `forward` can
+    /// reach), with the process and job that own each. Columns: PORT ADDRESS
+    /// PID JOB COMMAND (`-` when unknown).
+    Ports(PortsArgs),
     /// Client: check, stage by stage, that this machine can reach the host
     /// and that the token works (token, bind, relay, dial, auth, broker, and
     /// with `--vm` the VM's worker). Reports the first failing stage.
@@ -419,6 +436,41 @@ struct PullArgs {
 }
 
 #[derive(Debug, Args)]
+struct ForwardArgs {
+    #[command(flatten)]
+    token: TokenArg,
+    #[command(flatten)]
+    vm: VmArg,
+    /// Local address to listen on, for every port. Anything but a loopback
+    /// address makes the forward reachable from the network.
+    #[arg(long, default_value = "127.0.0.1", value_name = "ADDR", value_parser = crate::compute::forward::parse_bind)]
+    bind: std::net::IpAddr,
+    /// How long to keep trying to reconnect after the connection drops
+    /// (`5m`, `30s`; `0` disables reconnecting).
+    #[arg(long, default_value = "5m", value_name = "DURATION", value_parser = client::parse_reconnect)]
+    reconnect: Duration,
+    /// Log each forwarded connection on stderr.
+    #[arg(long, short)]
+    verbose: bool,
+    /// What to forward: `PORT` (same port here and in the VM), `LOCAL:PORT`,
+    /// or `0:PORT` for any free local port.
+    #[arg(value_name = "[LOCAL:]PORT", required = true, value_parser = crate::compute::forward::parse_spec)]
+    ports: Vec<crate::compute::forward::Spec>,
+}
+
+#[derive(Debug, Args)]
+struct PortsArgs {
+    #[command(flatten)]
+    token: TokenArg,
+    #[command(flatten)]
+    vm: VmArg,
+    /// Machine-readable output: the JSON array of listeners, each with
+    /// `port`, `addr`, `inode`, `pid`, `cmd` and `job` (null when unknown).
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct DoctorArgs {
     #[command(flatten)]
     token: TokenArg,
@@ -462,6 +514,8 @@ pub(super) async fn run(args: ComputeArgs) -> Result<()> {
         ComputeAction::Cancel(a) => cancel(a).await,
         ComputeAction::Push(a) => push(a).await,
         ComputeAction::Pull(a) => pull(a).await,
+        ComputeAction::Forward(a) => forward(a).await,
+        ComputeAction::Ports(a) => ports(a).await,
         ComputeAction::Doctor(a) => doctor(a).await,
         ComputeAction::Session(a) => match a.action {
             SessionAction::Start { token, idle } => session_start(&token, idle).await,
@@ -764,6 +818,73 @@ async fn jobs(args: JobsArgs) -> Result<()> {
         crate::outln!("{:<30} {:<18} {:>5} {:>5}  {:<14} {}", JobRef::display(&vm, j["job"].as_str().unwrap_or("?")), state, code, age, j["label"].as_str().unwrap_or(""), argv);
     }
     Ok(())
+}
+
+async fn ports(args: PortsArgs) -> Result<()> {
+    let token = require_token(&args.token);
+    let (dialer, session) = match open_session(&token).await {
+        Ok(x) => x,
+        Err(f) => die(f.exit_code(), &f.message()),
+    };
+    let res = client::list_ports(session, args.vm.vm.as_deref()).await;
+    close_quietly(&dialer).await;
+    let (vm, ports) = match res {
+        Ok(x) => x,
+        Err(f) => die(f.exit_code(), &f.message()),
+    };
+    if args.json {
+        emit_json(&Value::Array(ports));
+    } else if ports.is_empty() {
+        crate::outln!("no listening ports in {vm}");
+    } else {
+        crate::outln!("{}", client::format_ports(&ports));
+    }
+    Ok(())
+}
+
+async fn forward(args: ForwardArgs) -> Result<()> {
+    use crate::compute::forward as fwd;
+    let token = require_token(&args.token);
+    // Bind every port first: a busy one is a usage-level failure, before any dialing.
+    let mut listeners = Vec::new();
+    for spec in &args.ports {
+        match fwd::bind_spec(args.bind, *spec).await {
+            Ok(l) => listeners.push((l, spec.port)),
+            Err(e) => die(1, &format!("cannot listen on {}:{}: {e}", args.bind, spec.local)),
+        }
+    }
+    if !args.bind.is_loopback() {
+        for (l, _) in &listeners {
+            if let Ok(a) = l.local_addr() {
+                eprintln!("azula: warning: listening on {a}, reachable from the network");
+            }
+        }
+    }
+    // Never through a session helper: it splices one stream per request.
+    let dialer = match Dialer::bind(&token).await {
+        Ok(d) => d.direct(),
+        Err(f) => die(f.exit_code(), &f.message()),
+    };
+    let checked = match fwd::check(&dialer, args.vm.vm.as_deref()).await {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            close_quietly(&dialer).await;
+            die(code, &msg)
+        }
+    };
+    let forwarder = fwd::Forwarder::new(dialer, checked.vm, Policy::with_window(args.reconnect), args.verbose);
+    for (l, port) in listeners {
+        let local = l.local_addr().map(|a| a.to_string()).unwrap_or_default();
+        crate::compute::out::write_bytes(format!("forwarding {local} -> {}:{port}\n", forwarder.vm()).as_bytes());
+        tokio::spawn(fwd::accept_loop(forwarder.clone(), l, port));
+    }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(3), forwarder.close()).await;
+    std::process::exit(0);
 }
 
 async fn cancel(args: CancelArgs) -> Result<()> {

@@ -20,7 +20,7 @@ use crate::frame::{read_frame, write_frame};
 use crate::identity::resolve;
 use crate::jobs::{self, Job};
 use crate::util::{lock, now_s, random_hex};
-use crate::{files, VERSION};
+use crate::{files, portfwd, VERSION};
 
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/azula";
 
@@ -175,6 +175,8 @@ impl Server {
 pub trait Conn: Read + Write + Send + Sync + Sized + 'static {
     fn dup(&self) -> io::Result<Self>;
     fn shutdown(&self);
+    /// Half-close: no more bytes from us, the peer's still readable.
+    fn shutdown_write(&self);
 }
 
 impl Conn for TcpStream {
@@ -184,6 +186,9 @@ impl Conn for TcpStream {
     fn shutdown(&self) {
         let _ = TcpStream::shutdown(self, Shutdown::Both);
     }
+    fn shutdown_write(&self) {
+        let _ = TcpStream::shutdown(self, Shutdown::Write);
+    }
 }
 
 impl Conn for UnixStream {
@@ -192,6 +197,9 @@ impl Conn for UnixStream {
     }
     fn shutdown(&self) {
         let _ = UnixStream::shutdown(self, Shutdown::Both);
+    }
+    fn shutdown_write(&self) {
+        let _ = UnixStream::shutdown(self, Shutdown::Write);
     }
 }
 
@@ -246,6 +254,8 @@ pub fn handle<C: Conn>(mut conn: C, srv: &Arc<Server>) {
             "cancel_job" => jobs::cancel_job(srv, &f, &mut conn),
             "put" => files::put(srv, &f, &mut conn, &mut reader),
             "get" => files::get(srv, &f, &mut conn),
+            "tcp" => portfwd::tcp(srv, &f, &mut conn, reader),
+            "ports" => portfwd::ports(srv, &f, &mut conn, reader),
             other => send_error(
                 &mut conn,
                 "bad_request",
@@ -305,5 +315,6 @@ fn pong(srv: &Server) -> Value {
         "user": id.name,
         "jobs_running": srv.running_count(),
         "disk_free_mb": disk_free_mb(&srv.cfg.state_dir),
+        "features": ["tcp", "ports"],
     })
 }

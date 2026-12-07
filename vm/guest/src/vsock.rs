@@ -58,6 +58,10 @@ impl Conn for VsockStream {
     fn shutdown(&self) {
         unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
     }
+
+    fn shutdown_write(&self) {
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_WR) };
+    }
 }
 
 /// Listen on `VMADDR_CID_ANY:port` and serve forever.
