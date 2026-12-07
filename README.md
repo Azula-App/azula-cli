@@ -100,7 +100,7 @@ relay hosts iroh dials by default:
 
 Reached over HTTPS (443). Source:
 [`iroh/src/defaults.rs`](https://github.com/n0-computer/iroh/blob/main/iroh/src/defaults.rs)'s
-`prod` module — verified against `iroh 1.5.0`, the version pinned in
+`prod` module — verified against `iroh 1.6.0`, the version pinned in
 `Cargo.lock` as of this writing (hosts unchanged since 1.0.0). n0 can add or retire relay nodes between
 iroh releases, so re-check that file (or `cargo tree -p iroh` for the
 locked version, then the matching tag on GitHub) if the pinned iroh version

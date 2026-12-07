@@ -43,7 +43,7 @@ pub struct EndpointOptions {
     pub quic_timeouts: Option<(Duration, Duration)>,
     /// `Some(url)` homes the endpoint on that one relay instead of n0's
     /// default map: `Builder::relay_mode(RelayMode::Custom(RelayMap::from(url)))`
-    /// (iroh 1.5, `iroh::endpoint::RelayMode`, `iroh::RelayMap: From<RelayUrl>`).
+    /// (iroh 1.6, `iroh::endpoint::RelayMode`, `iroh::RelayMap: From<RelayUrl>`).
     /// Compute clients use the token's relay so both directions of a
     /// connection meet on the host's relay. Address discovery is unchanged.
     pub relay_url: Option<iroh::RelayUrl>,
